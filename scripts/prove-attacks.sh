@@ -47,14 +47,32 @@ if [ -z "${ATTACKS_INNER:-}" ]; then
   # reclaimed. Both scratch copies come from `git archive HEAD` — and the proof
   # then re-executes ITS OWN committed copy from the pristine tree, so a
   # live-tree edit to this script mid-run cannot skew the table or the verdicts.
-  lockdir="${TMPDIR:-/tmp}/prove-attacks.lock.d"
-  for _ in $(seq 1 100); do
-    if mkdir "$lockdir" 2>/dev/null; then break; fi
+  # The lock lives in the repo's shared git dir — fixed, not per-session — so a
+  # worktree, the root proof and the template proof all exclude each other.
+  lockdir="$(git rev-parse --git-common-dir)/prove-attacks.lock.d"
+  got=
+  empty=0
+  # PROVE_LOCK_TRIES shortens the wait only for the live-holder test.
+  for _ in $(seq 1 "${PROVE_LOCK_TRIES:-150}"); do
+    if mkdir "$lockdir" 2>/dev/null; then got=1; break; fi
     holder="$(cat "$lockdir/pid" 2>/dev/null || true)"
-    if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then rm -rf "$lockdir"; continue; fi
+    if [ -n "$holder" ]; then
+      empty=0
+      if ! kill -0 "$holder" 2>/dev/null; then
+        mv "$lockdir" "$lockdir.stale.$$" 2>/dev/null && rm -rf "$lockdir.stale.$$"
+      fi
+    else
+      empty=$((empty + 1))
+      if [ "$empty" -ge 50 ]; then
+        mv "$lockdir" "$lockdir.stale.$$" 2>/dev/null && rm -rf "$lockdir.stale.$$"
+        empty=0
+      fi
+    fi
     sleep 0.2
   done
-  [ -d "$lockdir" ] || {
+  # The flag — not the dir's existence — decides: a holder's dir would pass the
+  # old [ -d ] test and let a timed-out waiter proceed and steal the lock.
+  [ -n "$got" ] || {
     echo "error: another prove-attacks run (pid ${holder:-?}) holds $lockdir" >&2
     exit 1
   }
@@ -93,9 +111,11 @@ trap 'rm -rf "$work" "$pristine" "$lockdir"' EXIT
 export CARGO_TARGET_DIR="$ATTACKS_TARGET"
 # Binaries baked by earlier runs hold a since-renamed manifest path; start fresh.
 rm -rf "$CARGO_TARGET_DIR"
-# A caller's RUSTFLAGS (a sanitizer, -D warnings) would skew the proof build;
-# CARGO_ENCODED_RUSTFLAGS overrides it, so it is cleared too.
-export RUSTFLAGS=
+# Mutants build to the gate's standard: -D warnings, pinned toolchain, locked
+# deps. A mutation that only compiles by warning is redrawn — a mutant that
+# cannot build clean proves nothing. CARGO_ENCODED_RUSTFLAGS would override
+# this, so it is cleared.
+export RUSTFLAGS="-D warnings"
 unset CARGO_ENCODED_RUSTFLAGS
 bounded_seq=0
 
@@ -127,7 +147,7 @@ mutations=(
   # --- ratelimit ---
   "shed-gate|crates/platform-server/src/middleware.rs|try_acquire\(\)	try_acquire_many(0)|platform-attacks|ratelimit|the_shed_gate_cannot_be_evaded_by_spoofed_client_headers"
   # --- replay ---
-  "idempotency-replay|crates/platform-db/src/desired.rs|idempotency_key$	None::<&str>|platform-attacks|replay|the_same_key_replays_the_same_operation"
+  "idempotency-replay|crates/platform-db/src/desired.rs|replayed: true	replayed: false|platform-attacks|replay|the_same_key_replays_the_same_operation"
   "idempotency-conflict|crates/platform-db/src/desired.rs|Err\(AdmitError::IdempotencyConflict\)	Ok(Admitted { operation_id: OperationId(id), revision, replayed: true })|platform-attacks|replay|the_same_key_with_a_different_payload_is_refused"
   "idempotency-key-shape|crates/platform-server/src/handlers.rs|is_ascii_graphic	is_ascii|platform-attacks|replay|malformed_idempotency_keys_are_refused"
   # --- ssrf ---
@@ -135,7 +155,7 @@ mutations=(
   "name-charset|crates/platform-domain/src/ids.rs|b\.is_ascii_lowercase\(\) \x7c\x7c b\.is_ascii_digit\(\) \x7c\x7c b == b'_'	true|platform-attacks|ssrf|desired_state_refuses_every_smuggled_url_shape"
   "project-id-parse|crates/platform-server/src/handlers.rs|ProjectId::parse\(raw\)\.map_err\(\x7ce\x7c ApiError::Invalid\(e\.to_string\(\)\)\)	Ok(ProjectId::parse(raw).unwrap())|platform-attacks|ssrf|a_url_shaped_project_or_operation_is_never_a_target"
   # --- tenant ---
-  "project-scope|crates/platform-db/src/desired.rs|WHERE project = \\\$1	WHERE project != \$1|platform-attacks|tenant|another_projects_state_is_not_visible"
+  "project-scope|crates/platform-db/src/desired.rs|WHERE project = \\\$1	WHERE (project = \$1 OR TRUE)|platform-attacks|tenant|another_projects_state_is_not_visible"
   "operation-lookup|crates/platform-db/src/log.rs|WHERE o\.id = \\\$1	WHERE (o.id = \$1 OR TRUE)|platform-attacks|tenant|operation_ids_are_not_guessable"
   "no-fallback|crates/platform-server/src/lib.rs|Router::new\(\)	Router::new().fallback(get(handlers::livez))|platform-attacks|tenant|path_traversal_and_encoding_tricks_are_refused"
 )
@@ -208,7 +228,10 @@ for i, line in enumerate(lines):
 if first is None:
     sys.exit(f"the mutation for {marker} changed nothing")
 open(path, "w").write("\n".join(lines))
-print(first + 1)
+line = lines[first]
+m = re.search(r"\b(?:unwrap_err|unwrap|expect|panic)\b!?\s*\(", line)
+col = m.start() + 1 if m else 1
+print(f"{first + 1}:{col}")
 PY
 }
 
@@ -273,28 +296,49 @@ for row in "${mutations[@]}"; do
   # Restore from the pristine copy of the commit — never the live tree, which a
   # mid-run edit could have changed since the baseline.
   cp "$pristine/$file" "$work/$file"
-  mutated_line="$(mutate "$file" "$name" "$pattern" "$replacement")"
-  # The kill must land on the protection's own decisive LINE, matched with
-  # grep -F: a panic mutant's mutated source line, or for an assertion mutant
-  # the line after the test's DECISIVE(test) marker — resolved from the
-  # pristine copy, never the live tree. There is no file-level fallback: a
-  # panic in setup, a helper or another assertion does not count.
+  mutated_at="$(mutate "$file" "$name" "$pattern" "$replacement")"
+  mutated_line="${mutated_at%%:*}"
+  mutated_col="${mutated_at##*:}"
+  # The kill must land on the protection's own decisive SPOT, matched with
+  # grep -F: a panic mutant's mutated source line:col, or for an assertion
+  # mutant the line:col after the test's DECISIVE(test) marker — resolved from
+  # the pristine copy, never the live tree. There is no file-level fallback: a
+  # panic in setup, a helper or another assertion does not count. A marker on a
+  # bare status precondition, or a line carrying an unwrap/expect/`?`/helper
+  # macro, is refused outright — either would let the wrong panic count.
   case "$replacement" in
-    *.unwrap\(\)*|*panic!*) pin="panicked at ${file}:${mutated_line}:" ;;
+    *.unwrap\(\)*|*panic!*) pin="panicked at ${file}:${mutated_line}:${mutated_col}:" ;;
     *)
       marker_file="$pristine/tests/attacks/tests/$target.rs"
       [ -f "$marker_file" ] || {
         echo "error: row $name names test $test but there is no $marker_file" >&2
         exit 1
       }
-      hits="$(grep -n -F "DECISIVE($test)" "$marker_file" || true)"
-      [ "$(printf '%s\n' "$hits" | grep -c .)" = "1" ] || {
-        echo "error: $marker_file must carry exactly one DECISIVE($test) marker, found:" >&2
-        printf '%s\n' "$hits" >&2
-        exit 1
-      }
-      pin="panicked at tests/attacks/tests/${target}.rs:$((${hits%%:*} + 1)):"
-      ;;
+      pin="panicked at tests/attacks/tests/${target}.rs:$(python3 -I - "$marker_file" "$test" <<'PY'
+import re, sys
+path, test = sys.argv[1], sys.argv[2]
+lines = open(path).read().split("\n")
+hits = [i for i, l in enumerate(lines) if f"DECISIVE({test})" in l]
+if len(hits) != 1:
+    sys.exit(f"error: {path} must carry exactly one DECISIVE({test}) marker, found {len(hits)}")
+lineno = hits[0] + 2
+dline = lines[lineno - 1]
+if re.search(r"status", dline) and re.search(r"(==|,\s*)2\d\d\b|is_success\(", dline):
+    sys.exit(f"error: {path}:{lineno} is a bare status precondition, not the protection's check: {dline.strip()}")
+if re.search(r"\bunwrap(_err)?\s*\(|\bexpect\s*\(", dline) and re.search(r"\bassert", dline):
+    sys.exit(f"error: {path}:{lineno} mixes an assert with a panic-capable call: {dline.strip()}")
+if re.search(r"[a-z0-9_\)\]]\?", dline):
+    sys.exit(f"error: {path}:{lineno} carries a try operator: {dline.strip()}")
+safe = {"assert","assert_eq","assert_ne","panic","matches","unreachable","unimplemented","todo","format","vec","json","write","writeln","print","println","eprint","eprintln","dbg","concat","env","include_str","include_bytes","line","column","file","stringify"}
+for m in re.finditer(r"\b(\w+)!", dline):
+    if m.group(1) not in safe:
+        sys.exit(f"error: {path}:{lineno} carries a non-assert macro {m.group(1)}!: {dline.strip()}")
+m = re.search(r"\b(assert_eq|assert_ne|assert|panic|matches|unreachable|unwrap_err|unwrap|expect)(!|\()", dline)
+if not m:
+    sys.exit(f"error: {path}:{lineno} carries no panic-capable assert: {dline.strip()}")
+print(f"{lineno}:{m.start() + 1}")
+PY
+):" ;;
   esac
   started=$(date +%s)
   set +e

@@ -38,9 +38,9 @@ async fn the_same_key_replays_the_same_operation() {
     assert_eq!(first["replayed"], false);
 
     let second = put(&s, &client, "delivery-1", desired).await;
-    // DECISIVE(the_same_key_replays_the_same_operation)
     assert_eq!(second.status().as_u16(), 202);
     let second: Value = second.json().await.unwrap();
+    // DECISIVE(the_same_key_replays_the_same_operation)
     assert_eq!(second["replayed"], true, "replay was not flagged: {second}");
     assert_eq!(second["operation_id"], first["operation_id"]);
     assert_eq!(second["revision"], first["revision"]);

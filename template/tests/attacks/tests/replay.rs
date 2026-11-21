@@ -393,9 +393,46 @@ async fn every_sign_in_rotates_the_session_id() {
             .send()
             .await
             .unwrap();
-        // DECISIVE(every_sign_in_rotates_the_session_id)
         assert_eq!(r.status().as_u16(), 200);
         let id = common::cookie_value(r.headers(), "starter_session").unwrap();
         assert!(ids.insert(id), "a session id was issued twice");
     }
+}
+
+/// Sign-in must never adopt a session id the client already holds — a planted
+/// cookie is how session-fixation works. The response must carry a fresh id,
+/// and the presented one must never become valid.
+#[tokio::test]
+async fn a_presented_session_id_is_never_adopted() {
+    let s = spawn().await;
+    let client = reqwest::Client::new();
+    let email = "fixation@example.test";
+    s.verified_session(email).await;
+    // A well-formed-looking id an attacker has planted ahead of the login.
+    let presented = "a".repeat(64);
+    let r = client
+        .post(s.url("/v1/session"))
+        .header("cookie", format!("starter_session={presented}"))
+        .json(&json!({ "email": email, "password": common::PASSWORD }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let issued = common::cookie_value(r.headers(), "starter_session").unwrap();
+    // DECISIVE(a_presented_session_id_is_never_adopted)
+    assert_ne!(
+        issued, presented,
+        "sign-in adopted the presented session id"
+    );
+    let r = client
+        .get(s.url("/v1/me"))
+        .header("cookie", format!("starter_session={presented}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r.status().as_u16(),
+        401,
+        "the presented id became a session"
+    );
 }

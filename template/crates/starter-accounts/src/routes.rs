@@ -370,7 +370,7 @@ async fn sign_in(
     if !verified {
         return Err(AccountsError::EmailUnverified);
     }
-    // ATTACK(session-rotation)
+    // ATTACK(session-fixation)
     let session = tokens::new_hex_secret().map_err(internal)?;
     let settings = accounts.settings();
     store::signed_in(

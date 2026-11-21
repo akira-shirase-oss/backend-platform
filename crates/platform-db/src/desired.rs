@@ -41,7 +41,6 @@ pub async fn put_desired(
     // idempotency key won the race, and then finds that write.
     for pass in 0..2 {
         let mut tx = pool.begin().await?;
-        // ATTACK(idempotency-replay)
         if let Some(key) = idempotency_key
             && let Some((id, revision, same)) = sqlx::query_as::<_, (Uuid, i64, bool)>(
                 "SELECT id, revision, desired = $3 FROM operations
@@ -54,6 +53,7 @@ pub async fn put_desired(
             .await?
         {
             tx.rollback().await?;
+            // ATTACK(idempotency-replay)
             return if same {
                 Ok(Admitted {
                     operation_id: OperationId(id),

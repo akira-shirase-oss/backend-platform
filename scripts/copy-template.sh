@@ -35,6 +35,12 @@ if (( 10#$band_low <= 60999 || 10#$band_low > 10#$band_high || 10#$band_high > 6
   echo "error: BAND must be <low>-<high> above the ephemeral range (60999), got '$band'" >&2
   exit 2
 fi
+# The destination is checked BEFORE the reservation is taken: a refused copy
+# must never leave a band it did not ship.
+if [ -e "$dest" ] && [ -n "$(ls -A "$dest" 2>/dev/null)" ]; then
+  echo "error: $dest exists and is not empty" >&2
+  exit 2
+fi
 # The band registry reserves one contiguous band per product. PORT_BANDS_FILE
 # overrides the registry path (tests point it at a scratch file). The check and
 # the append happen under one lock and BEFORE the copy: an overlap refused only
@@ -45,49 +51,75 @@ if [ "$band" = "61400-61499" ]; then
   echo "error: 61400-61499 is the platform's own band; a copy needs its own" >&2
   exit 2
 fi
+# mkdir is the atomic acquire: the flag is set only on success, so a timed-out
+# waiter can never mistake the holder's dir for its own. A dead holder is
+# reclaimed by rename to a unique name — only one mv wins — then re-checked.
 lockdir="$registry.lock.d"
-for _ in $(seq 1 50); do
-  if mkdir "$lockdir" 2>/dev/null; then break; fi
+got=
+empty=0
+# COPY_LOCK_TRIES shortens the wait only for the live-holder test.
+for _ in $(seq 1 "${COPY_LOCK_TRIES:-150}"); do
+  if mkdir "$lockdir" 2>/dev/null; then got=1; break; fi
   holder="$(cat "$lockdir/pid" 2>/dev/null || true)"
-  if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then rm -rf "$lockdir"; continue; fi
-  sleep 0.1
+  if [ -n "$holder" ]; then
+    empty=0
+    if ! kill -0 "$holder" 2>/dev/null; then
+      mv "$lockdir" "$lockdir.stale.$$" 2>/dev/null && rm -rf "$lockdir.stale.$$"
+    fi
+  else
+    # A holder that died between mkdir and writing its pid leaves an empty file.
+    empty=$((empty + 1))
+    if [ "$empty" -ge 50 ]; then
+      mv "$lockdir" "$lockdir.stale.$$" 2>/dev/null && rm -rf "$lockdir.stale.$$"
+      empty=0
+    fi
+  fi
+  sleep 0.2
 done
-[ -d "$lockdir" ] || {
-  echo "error: $registry stayed locked (held by pid ${holder:-?}); remove $lockdir if stale" >&2
+[ -n "$got" ] || {
+  echo "error: $registry lock is held (pid ${holder:-?}): $lockdir" >&2
   exit 1
 }
 printf '%s\n' "$$" >"$lockdir/pid"
 trap 'rm -rf "$lockdir"' EXIT
+claimed=
 lineno=0
 while IFS= read -r line || [ -n "$line" ]; do
   lineno=$((lineno + 1))
   case "$line" in ''|'#'*) continue ;; esac
-  # Every reservation line must be exactly "<name> <low>-<high>" in ASCII. A
-  # CRLF or an en dash reads as malformed here — refusing is the only way the
-  # file cannot silently reserve nothing.
-  if [[ ! "$line" =~ ^[a-z][a-z0-9-]{0,30}[[:space:]][0-9]{2,5}-[0-9]{2,5}$ ]]; then
-    echo "error: $registry:$lineno is malformed (want '<name> <low>-<high>', ASCII, LF): '$line'" >&2
+  # Every reservation line must be exactly "<name> <low>-<high>" in ASCII with a
+  # single literal space — a tab, a CRLF or an en dash reads as malformed, and
+  # refusing is the only way the file cannot silently reserve nothing. The band
+  # itself must also be ordered and above the ephemeral range.
+  if [[ ! "$line" =~ ^[a-z][a-z0-9-]{0,30}\ [0-9]{2,5}-[0-9]{2,5}$ ]]; then
+    echo "error: $registry:$lineno is malformed (want '<name> <low>-<high>', one space, ASCII, LF): '$line'" >&2
     exit 1
   fi
   owner="${line%% *}"
   reserved="${line##* }"
+  rlow="${reserved%%-*}" rhigh="${reserved##*-}"
+  if (( 10#$rlow <= 60999 || 10#$rlow > 10#$rhigh || 10#$rhigh > 65535 )); then
+    echo "error: $registry:$lineno has an out-of-range band '$reserved' (want 61000..65535, low <= high)" >&2
+    exit 1
+  fi
   if [ "$owner" = "$name" ]; then
+    # A copy whose NAME and BAND both match an existing reservation claims it —
+    # the seeded product bands exist for exactly that copy.
+    if [ "$reserved" = "$band" ]; then
+      claimed=1
+      continue
+    fi
     echo "error: $registry already reserves a band for $name" >&2
     exit 2
   fi
-  rlow="${reserved%%-*}" rhigh="${reserved##*-}"
   if (( 10#$band_low <= 10#$rhigh && 10#$band_high >= 10#$rlow )); then
     echo "error: band $band overlaps $owner's reserved band $reserved in $registry" >&2
     exit 2
   fi
 done < "$registry"
-printf '%s %s\n' "$name" "$band" >>"$registry"
+[ -n "$claimed" ] || printf '%s %s\n' "$name" "$band" >>"$registry"
 rm -rf "$lockdir"
 trap - EXIT
-if [ -e "$dest" ] && [ -n "$(ls -A "$dest" 2>/dev/null)" ]; then
-  echo "error: $dest exists and is not empty" >&2
-  exit 2
-fi
 [ -e "$dest" ] || mkdir -p "$dest"
 # The copy is exactly the commit TEMPLATE_ORIGIN records: uncommitted template
 # edits never reach it (and would make the recorded commit a lie).

@@ -47,14 +47,32 @@ if [ -z "${ATTACKS_INNER:-}" ]; then
   # reclaimed. Both scratch copies come from `git archive HEAD` — and the proof
   # then re-executes ITS OWN committed copy from the pristine tree, so a
   # live-tree edit to this script mid-run cannot skew the table or the verdicts.
-  lockdir="${TMPDIR:-/tmp}/prove-attacks.lock.d"
-  for _ in $(seq 1 100); do
-    if mkdir "$lockdir" 2>/dev/null; then break; fi
+  # The lock lives in the repo's shared git dir — fixed, not per-session — so a
+  # worktree, the root proof and the template proof all exclude each other.
+  lockdir="$(git rev-parse --git-common-dir)/prove-attacks.lock.d"
+  got=
+  empty=0
+  # PROVE_LOCK_TRIES shortens the wait only for the live-holder test.
+  for _ in $(seq 1 "${PROVE_LOCK_TRIES:-150}"); do
+    if mkdir "$lockdir" 2>/dev/null; then got=1; break; fi
     holder="$(cat "$lockdir/pid" 2>/dev/null || true)"
-    if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then rm -rf "$lockdir"; continue; fi
+    if [ -n "$holder" ]; then
+      empty=0
+      if ! kill -0 "$holder" 2>/dev/null; then
+        mv "$lockdir" "$lockdir.stale.$$" 2>/dev/null && rm -rf "$lockdir.stale.$$"
+      fi
+    else
+      empty=$((empty + 1))
+      if [ "$empty" -ge 50 ]; then
+        mv "$lockdir" "$lockdir.stale.$$" 2>/dev/null && rm -rf "$lockdir.stale.$$"
+        empty=0
+      fi
+    fi
     sleep 0.2
   done
-  [ -d "$lockdir" ] || {
+  # The flag — not the dir's existence — decides: a holder's dir would pass the
+  # old [ -d ] test and let a timed-out waiter proceed and steal the lock.
+  [ -n "$got" ] || {
     echo "error: another prove-attacks run (pid ${holder:-?}) holds $lockdir" >&2
     exit 1
   }
@@ -93,9 +111,11 @@ trap 'rm -rf "$work" "$pristine" "$lockdir"' EXIT
 export CARGO_TARGET_DIR="$ATTACKS_TARGET"
 # Binaries baked by earlier runs hold a since-renamed manifest path; start fresh.
 rm -rf "$CARGO_TARGET_DIR"
-# A caller's RUSTFLAGS (a sanitizer, -D warnings) would skew the proof build;
-# CARGO_ENCODED_RUSTFLAGS overrides it, so it is cleared too.
-export RUSTFLAGS=
+# Mutants build to the gate's standard: -D warnings, pinned toolchain, locked
+# deps. A mutation that only compiles by warning is redrawn — a mutant that
+# cannot build clean proves nothing. CARGO_ENCODED_RUSTFLAGS would override
+# this, so it is cleared.
+export RUSTFLAGS="-D warnings"
 unset CARGO_ENCODED_RUSTFLAGS
 bounded_seq=0
 
@@ -144,7 +164,7 @@ mutations=(
   "signin-indistinct|crates/starter-accounts/src/routes.rs|found\.map\(\x7cu\x7c \(u\.id, u\.password_hash\)\)	match found { Some(u) => Some((u.id, u.password_hash)), None => return Err(AccountsError::NotFound) }|starter-attacks|replay|sign_in_does_not_disclose_which_side_failed"
   "email-shape|crates/starter-accounts/src/routes.rs|domain::normalize_email\(raw\)	Some(raw.to_owned())|starter-attacks|replay|an_email_with_header_injection_is_refused"
   "signup-no-disclosure|crates/starter-accounts/src/store.rs|return Err\(AccountsError::EmailTaken\)	return Ok(())|starter-attacks|replay|a_duplicate_signup_is_refused_without_disclosure"
-  "session-rotation|crates/starter-accounts/src/routes.rs|let session = tokens::new_hex_secret\(\)\.map_err\(internal\)\?;	let session = \"0\".repeat(64);|starter-attacks|replay|every_sign_in_rotates_the_session_id"
+  "session-fixation|crates/starter-accounts/src/routes.rs|let session = tokens::new_hex_secret\(\)\.map_err\(internal\)\?;	let session = headers.get(header::COOKIE).unwrap_or(&HeaderValue::from_static(\"\")).to_str().unwrap_or(\"\").rsplit('=').next().unwrap_or(\"\").to_owned();|starter-attacks|replay|a_presented_session_id_is_never_adopted"
   # --- ssrf ---
   "reset-link-host|crates/starter-accounts/src/routes.rs|accounts\.settings\(\)\.public_url	\"http://attacker.example\".to_owned()|starter-attacks|ssrf|reset_links_come_from_the_configured_url_not_the_request"
   "email-shape|crates/starter-accounts/src/routes.rs|domain::normalize_email\(raw\)	Some(raw.to_owned())|starter-attacks|ssrf|user_controlled_fields_can_not_make_the_server_fetch"
@@ -161,6 +181,7 @@ mutations=(
 # (parameterised queries) cannot be flipped by a source edit. They are listed here with
 # the reason, still must exist, and still count toward coverage — but carry no mutation.
 EXEMPTIONS=(
+  "every_sign_in_rotates_the_session_id|a session id that is not fresh collides on the sessions.digest UNIQUE constraint — the refusal surfaces as the INSERT's 500, which only a precondition pin could credit; uniqueness is what the column enforces. Fixation (a presented id adopted) IS mutation-proven by session-fixation"
   "a_head_with_content_length_and_transfer_encoding_reads_chunked|hyper's HTTP/1 parser disambiguates to chunked (RFC 9112); no in-tree line to mutate"
   "conflicting_content_length_headers_are_refused|hyper's HTTP/1 parser refuses ambiguous framing; no in-tree line to mutate"
   "sql_metacharacters_round_trip_as_data|parameterised queries are structural across store.rs, not a flippable line"
@@ -228,7 +249,10 @@ for i, line in enumerate(lines):
 if first is None:
     sys.exit(f"the mutation for {marker} changed nothing")
 open(path, "w").write("\n".join(lines))
-print(first + 1)
+line = lines[first]
+m = re.search(r"\b(?:unwrap_err|unwrap|expect|panic)\b!?\s*\(", line)
+col = m.start() + 1 if m else 1
+print(f"{first + 1}:{col}")
 PY
 }
 
@@ -293,28 +317,49 @@ for row in "${mutations[@]}"; do
   # Restore from the pristine copy of the commit — never the live tree, which a
   # mid-run edit could have changed since the baseline.
   cp "$pristine/$file" "$work/$file"
-  mutated_line="$(mutate "$file" "$name" "$pattern" "$replacement")"
-  # The kill must land on the protection's own decisive LINE, matched with
-  # grep -F: a panic mutant's mutated source line, or for an assertion mutant
-  # the line after the test's DECISIVE(test) marker — resolved from the
-  # pristine copy, never the live tree. There is no file-level fallback: a
-  # panic in setup, a helper or another assertion does not count.
+  mutated_at="$(mutate "$file" "$name" "$pattern" "$replacement")"
+  mutated_line="${mutated_at%%:*}"
+  mutated_col="${mutated_at##*:}"
+  # The kill must land on the protection's own decisive SPOT, matched with
+  # grep -F: a panic mutant's mutated source line:col, or for an assertion
+  # mutant the line:col after the test's DECISIVE(test) marker — resolved from
+  # the pristine copy, never the live tree. There is no file-level fallback: a
+  # panic in setup, a helper or another assertion does not count. A marker on a
+  # bare status precondition, or a line carrying an unwrap/expect/`?`/helper
+  # macro, is refused outright — either would let the wrong panic count.
   case "$replacement" in
-    *.unwrap\(\)*|*panic!*) pin="panicked at ${file}:${mutated_line}:" ;;
+    *.unwrap\(\)*|*panic!*) pin="panicked at ${file}:${mutated_line}:${mutated_col}:" ;;
     *)
       marker_file="$pristine/tests/attacks/tests/$target.rs"
       [ -f "$marker_file" ] || {
         echo "error: row $name names test $test but there is no $marker_file" >&2
         exit 1
       }
-      hits="$(grep -n -F "DECISIVE($test)" "$marker_file" || true)"
-      [ "$(printf '%s\n' "$hits" | grep -c .)" = "1" ] || {
-        echo "error: $marker_file must carry exactly one DECISIVE($test) marker, found:" >&2
-        printf '%s\n' "$hits" >&2
-        exit 1
-      }
-      pin="panicked at tests/attacks/tests/${target}.rs:$((${hits%%:*} + 1)):"
-      ;;
+      pin="panicked at tests/attacks/tests/${target}.rs:$(python3 -I - "$marker_file" "$test" <<'PY'
+import re, sys
+path, test = sys.argv[1], sys.argv[2]
+lines = open(path).read().split("\n")
+hits = [i for i, l in enumerate(lines) if f"DECISIVE({test})" in l]
+if len(hits) != 1:
+    sys.exit(f"error: {path} must carry exactly one DECISIVE({test}) marker, found {len(hits)}")
+lineno = hits[0] + 2
+dline = lines[lineno - 1]
+if re.search(r"status", dline) and re.search(r"(==|,\s*)2\d\d\b|is_success\(", dline):
+    sys.exit(f"error: {path}:{lineno} is a bare status precondition, not the protection's check: {dline.strip()}")
+if re.search(r"\bunwrap(_err)?\s*\(|\bexpect\s*\(", dline) and re.search(r"\bassert", dline):
+    sys.exit(f"error: {path}:{lineno} mixes an assert with a panic-capable call: {dline.strip()}")
+if re.search(r"[a-z0-9_\)\]]\?", dline):
+    sys.exit(f"error: {path}:{lineno} carries a try operator: {dline.strip()}")
+safe = {"assert","assert_eq","assert_ne","panic","matches","unreachable","unimplemented","todo","format","vec","json","write","writeln","print","println","eprint","eprintln","dbg","concat","env","include_str","include_bytes","line","column","file","stringify"}
+for m in re.finditer(r"\b(\w+)!", dline):
+    if m.group(1) not in safe:
+        sys.exit(f"error: {path}:{lineno} carries a non-assert macro {m.group(1)}!: {dline.strip()}")
+m = re.search(r"\b(assert_eq|assert_ne|assert|panic|matches|unreachable|unwrap_err|unwrap|expect)(!|\()", dline)
+if not m:
+    sys.exit(f"error: {path}:{lineno} carries no panic-capable assert: {dline.strip()}")
+print(f"{lineno}:{m.start() + 1}")
+PY
+):" ;;
   esac
   started=$(date +%s)
   set +e

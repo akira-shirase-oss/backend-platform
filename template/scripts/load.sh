@@ -68,8 +68,6 @@ cargo build --quiet --release --locked -p starter-accounts --example smtp-sink -
 STARTERCTL=target/release/starterctl
 ctl "$db" bootstrap >/dev/null
 ctl "$db" migrate >/dev/null
-target/release/examples/smtp-sink "127.0.0.1:$sink_port" "$work/mail.log" >"$work/sink.log" 2>&1 &
-pids+=($!)
 # A port that already listens belongs to another product — k6 would load-test
 # that stranger. Refuse before launching anything (a connect probe, not HTTP).
 for p in "$port" "$sink_port"; do
@@ -78,6 +76,8 @@ for p in "$port" "$sink_port"; do
     exit 1
   fi
 done
+target/release/examples/smtp-sink "127.0.0.1:$sink_port" "$work/mail.log" >"$work/sink.log" 2>&1 &
+pids+=($!)
 STARTER_DATABASE_URL="$(role_url starter_app "$APP_PW" "$db")" STARTER_LISTEN="127.0.0.1:$port" \
   STARTER_SMTP_RELAY="127.0.0.1:$sink_port" STARTER_PUBLIC_URL="$base" STARTER_COOKIE_SECURE=false \
   STARTER_LOG=warn STARTER_MAX_IN_FLIGHT="${MAX_IN_FLIGHT:-256}" target/release/starter-server >"$work/server.log" 2>&1 &

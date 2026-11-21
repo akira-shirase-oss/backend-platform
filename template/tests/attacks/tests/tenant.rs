@@ -405,15 +405,14 @@ async fn an_api_token_is_refused_every_write_at_the_access_layer() {
         starter_accounts::domain::Action::ManageTokens,
         starter_accounts::domain::Action::Delete,
     ] {
-        let err = s
-            .accounts
-            .access(&headers, workspace, action)
-            .await
-            // DECISIVE(an_api_token_is_refused_every_write_at_the_access_layer)
-            .unwrap_err();
+        let err = s.accounts.access(&headers, workspace, action).await.err();
+        // DECISIVE(an_api_token_is_refused_every_write_at_the_access_layer)
         assert!(
-            matches!(err, starter_accounts::error::AccountsError::SessionRequired),
-            "{action:?}: {err}"
+            matches!(
+                err,
+                Some(starter_accounts::error::AccountsError::SessionRequired)
+            ),
+            "{action:?}: {err:?}"
         );
     }
     // The same guard still lets the token read the workspace it is scoped to.
@@ -439,5 +438,5 @@ async fn me_only_ever_returns_the_callers_own_account() {
         .unwrap();
     let body: Value = r.json().await.unwrap();
     // DECISIVE(me_only_ever_returns_the_callers_own_account)
-    assert_eq!(body["email"].as_str().unwrap(), "dave@example.test");
+    assert_eq!(body["email"].as_str(), Some("dave@example.test"));
 }

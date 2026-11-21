@@ -25,10 +25,10 @@ async fn another_projects_state_is_not_visible() {
     assert_eq!(put.status().as_u16(), 202);
 
     let alpha = authed(&client, Method::GET, &s.url("/v1/projects/alpha")).await;
-    // DECISIVE(another_projects_state_is_not_visible)
     assert_eq!(alpha.status().as_u16(), 200);
     // "beta" must get nothing of alpha: 404 with the standard envelope, no leak.
     let beta = authed(&client, Method::GET, &s.url("/v1/projects/beta")).await;
+    // DECISIVE(another_projects_state_is_not_visible)
     assert_eq!(beta.status().as_u16(), 404);
     let body = beta.text().await.unwrap();
     assert!(

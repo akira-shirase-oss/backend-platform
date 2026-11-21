@@ -55,6 +55,7 @@ rm -f "$unpinned"
 echo "pin check proven able to fail"
 
 scripts/check-ports.sh
+scripts/check-port-bands.sh
 # The port check must be able to fail too: a mapped host port and a loopback literal,
 # each alone outside the band (as CI proves for pins).
 # The out-of-band values reach the sample file through printf %s, so this script itself
