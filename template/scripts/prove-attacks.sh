@@ -122,7 +122,7 @@ bounded_seq=0
 # name|file|pattern<TAB>replacement (a Python regex, applied near the marker)|package|test target|test
 mutations=(
   # --- auth_bypass ---
-  "access-bypass|crates/starter-accounts/src/lib.rs|match self\.principal\(headers\)\.await\? \{	match (Principal::Session { user: Uuid::nil() }) {|starter-attacks|auth_bypass|protected_routes_refuse_anonymous_requests"
+  "access-bypass|crates/starter-accounts/src/lib.rs|match self\.principal\(headers\)\.await\? \{	match self.principal(headers).await.ok().unwrap_or(Principal::Session { user: Uuid::nil() }) {|starter-attacks|auth_bypass|protected_routes_refuse_anonymous_requests"
   "invite-required|crates/starter-accounts/src/store.rs|claimed\.rows_affected\(\) != 1	claimed.rows_affected() == 1|starter-attacks|auth_bypass|public_routes_stay_strict"
   "dup-authorization|crates/starter-accounts/src/lib.rs|authorization\.next\(\)\.is_some\(\)	authorization.next().is_none()|starter-attacks|auth_bypass|duplicate_authorization_headers_are_refused_in_either_order"
   "dup-session-cookie|crates/starter-accounts/src/lib.rs|pairs\.next\(\)\.is_some\(\)	pairs.next().is_none()|starter-attacks|auth_bypass|duplicate_session_cookies_are_refused"
@@ -145,7 +145,7 @@ mutations=(
   "token-parse|crates/starter-accounts/src/tokens.rs|secret\.len\(\) == 64	secret.bytes().nth(70).unwrap().is_ascii()|starter-attacks|fuzz|token_parsers_never_panic"
   "xff-parse|crates/starter-http/src/client.rs|hop\.trim\(\)\.parse::<IpAddr>\(\)	Ok::<IpAddr, std::net::AddrParseError>(hop.trim().parse::<IpAddr>().unwrap())|starter-attacks|fuzz|xff_parsing_never_panic_or_reads_past_the_rightmost_entry"
   "email-parse|crates/starter-accounts/src/domain.rs|split_once\('@'\)\?	split_once('@').unwrap()|starter-attacks|fuzz|validators_never_panic"
-  "public-url-loopback|crates/starter-server/src/config.rs|if !loopback	if false|starter-attacks|fuzz|config_refuses_garbage_values_and_names_the_variable"
+  "public-url-loopback|crates/starter-server/src/config.rs|if !loopback	if loopback|starter-attacks|fuzz|config_refuses_garbage_values_and_names_the_variable"
   "config-parse|crates/starter-server/src/config.rs|default_of\(name\)\.to_owned\(\)	panic!(\"config\")|starter-attacks|fuzz|config_never_panics_or_accepts_garbage"
   # --- headers ---
   "header-cap|crates/starter-http/src/serve.rs|max_buf_size\(64 \* 1024\)	max_buf_size(usize::MAX)|starter-attacks|headers|oversized_headers_are_431"
@@ -171,8 +171,8 @@ mutations=(
   # --- tenant ---
   "membership|crates/starter-accounts/src/lib.rs|ok_or\(AccountsError::NotFound\)\?	unwrap_or(domain::Role::Member)|starter-attacks|tenant|a_workspace_is_invisible_to_a_non_member"
   "membership|crates/starter-accounts/src/lib.rs|ok_or\(AccountsError::NotFound\)\?	unwrap_or(domain::Role::Member)|starter-attacks|tenant|resource_ids_of_other_users_are_not_guessable"
-  "token-scope|crates/starter-accounts/src/lib.rs|own != workspace	false|starter-attacks|tenant|an_api_token_sees_only_its_own_workspace_and_only_reads"
-  "token-read-only|crates/starter-accounts/src/lib.rs|action != Action::Read	false|starter-attacks|tenant|an_api_token_is_refused_every_write_at_the_access_layer"
+  "token-scope|crates/starter-accounts/src/lib.rs|own != workspace	own != own|starter-attacks|tenant|an_api_token_sees_only_its_own_workspace_and_only_reads"
+  "token-read-only|crates/starter-accounts/src/lib.rs|action != Action::Read	action != action|starter-attacks|tenant|an_api_token_is_refused_every_write_at_the_access_layer"
   "me-scoping|crates/starter-accounts/src/lib.rs|Principal::Session \{ user \} => Ok\(user\)	Principal::Session { .. } => Ok(Uuid::nil())|starter-attacks|tenant|me_only_ever_returns_the_callers_own_account"
   "role-allows|crates/starter-accounts/src/lib.rs|!allows\(role, action\)	false|starter-attacks|tenant|a_member_cannot_perform_owner_actions"
 )

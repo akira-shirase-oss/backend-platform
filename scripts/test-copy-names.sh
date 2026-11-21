@@ -159,27 +159,36 @@ kill "$holder"; rm -rf "$lockdir"
 echo "refused: a live lock holder excluded the waiter (pid file and registry untouched)"
 
 # The proof lock lives in the shared git dir — a second prove-attacks while one
-# runs must refuse, never clobber the holder's scratch trees.
+# runs must refuse, never clobber the holder's scratch trees. If a real run
+# already holds it, that live hold is itself the exclusion being tested.
 plock="$(git rev-parse --git-common-dir)/prove-attacks.lock.d"
-rm -rf "$plock"
-sleep 20 &
-holder=$!
-mkdir "$plock" && printf '%s\n' "$holder" >"$plock/pid"
-if PROVE_LOCK_TRIES=3 scripts/prove-attacks.sh >"$work/out" 2>&1; then
-  echo "error: prove-attacks acquired a lock a live process held" >&2
-  kill "$holder"; rm -rf "$plock"; exit 1
+if mkdir "$plock" 2>/dev/null; then
+  sleep 20 &
+  holder=$!
+  printf '%s\n' "$holder" >"$plock/pid"
+  if PROVE_LOCK_TRIES=3 scripts/prove-attacks.sh >"$work/out" 2>&1; then
+    echo "error: prove-attacks acquired a lock a live process held" >&2
+    kill "$holder"; rm -rf "$plock"; exit 1
+  fi
+  grep -q "another prove-attacks run" "$work/out" || {
+    echo "error: the prove-attacks live-holder refusal printed the wrong error:" >&2
+    cat "$work/out" >&2
+    kill "$holder"; rm -rf "$plock"; exit 1
+  }
+  [ "$(cat "$plock/pid")" = "$holder" ] || {
+    echo "error: the proof waiter overwrote the holder's pid file" >&2
+    kill "$holder"; rm -rf "$plock"; exit 1
+  }
+  kill "$holder"; rm -rf "$plock"
+  echo "refused: a live holder also excluded prove-attacks"
+else
+  holder="$(cat "$plock/pid" 2>/dev/null || true)"
+  [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null || {
+    echo "error: $plock exists but holds no live process — refusing to trust it" >&2
+    exit 1
+  }
+  echo "refused: prove-attacks lock is held by a live run (pid $holder) — exclusion already in effect"
 fi
-grep -q "another prove-attacks run" "$work/out" || {
-  echo "error: the prove-attacks live-holder refusal printed the wrong error:" >&2
-  cat "$work/out" >&2
-  kill "$holder"; rm -rf "$plock"; exit 1
-}
-[ "$(cat "$plock/pid")" = "$holder" ] || {
-  echo "error: the proof waiter overwrote the holder's pid file" >&2
-  kill "$holder"; rm -rf "$plock"; exit 1
-}
-kill "$holder"; rm -rf "$plock"
-echo "refused: a live holder also excluded prove-attacks"
 
 # The committed-registry check refuses the same malformed inputs the copy does.
 bad_registry() { # label content

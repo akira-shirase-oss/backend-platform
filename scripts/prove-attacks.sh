@@ -122,10 +122,10 @@ bounded_seq=0
 # name|file|pattern<TAB>replacement (a Python regex, applied near the marker)|package|test target|test
 mutations=(
   # --- auth_bypass ---
-  "anonymous-refused|crates/platform-server/src/auth.rs|_ => ApiError::Unauthorized\.into_response\(\),	_ => next.run(request).await,|platform-attacks|auth_bypass|no_authorization_header_is_refused_on_every_protected_route"
-  "anonymous-refused|crates/platform-server/src/auth.rs|_ => ApiError::Unauthorized\.into_response\(\),	_ => next.run(request).await,|platform-attacks|auth_bypass|a_token_in_the_query_string_is_not_authentication"
-  "anonymous-refused|crates/platform-server/src/auth.rs|_ => ApiError::Unauthorized\.into_response\(\),	_ => next.run(request).await,|platform-attacks|auth_bypass|empty_and_control_byte_authorization_values_are_refused"
-  "require-admin|crates/platform-server/src/auth.rs|constant_time_eq\(token\.as_bytes\(\), state\.admin_token\.expose\(\)\.as_bytes\(\)\)	true|platform-attacks|auth_bypass|malformed_bearer_headers_are_refused"
+  "anonymous-refused|crates/platform-server/src/auth.rs|_ => ApiError::Unauthorized\.into_response\(\),	_ => { let _ = ApiError::Unauthorized.into_response(); next.run(request).await },|platform-attacks|auth_bypass|no_authorization_header_is_refused_on_every_protected_route"
+  "anonymous-refused|crates/platform-server/src/auth.rs|_ => ApiError::Unauthorized\.into_response\(\),	_ => { let _ = ApiError::Unauthorized.into_response(); next.run(request).await },|platform-attacks|auth_bypass|a_token_in_the_query_string_is_not_authentication"
+  "anonymous-refused|crates/platform-server/src/auth.rs|_ => ApiError::Unauthorized\.into_response\(\),	_ => { let _ = ApiError::Unauthorized.into_response(); next.run(request).await },|platform-attacks|auth_bypass|empty_and_control_byte_authorization_values_are_refused"
+  "require-admin|crates/platform-server/src/auth.rs|constant_time_eq\(token\.as_bytes\(\), state\.admin_token\.expose\(\)\.as_bytes\(\)\)	constant_time_eq(token.as_bytes(), state.admin_token.expose().as_bytes()) == constant_time_eq(token.as_bytes(), state.admin_token.expose().as_bytes())|platform-attacks|auth_bypass|malformed_bearer_headers_are_refused"
   "dup-authorization|crates/platform-server/src/auth.rs|values\.next\(\)\.is_some\(\)	values.next().is_none()|platform-attacks|auth_bypass|duplicated_authorization_headers_are_refused"
   "livez-minimal|crates/platform-server/src/handlers.rs|\bok\b	ok — internals leaked: pool=PgPool(0x7f) admin_token=Secret(admin-…) xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|platform-attacks|auth_bypass|health_and_readiness_stay_open_but_reveal_nothing"
   # --- bodies ---
@@ -142,7 +142,7 @@ mutations=(
   "config-parse|crates/platform-server/src/config.rs|Self::default\(\)	if true { panic!(\"config\") } else { Self::default() }|platform-attacks|fuzz|config_parsers_never_panic_or_accept_garbage"
   "admin-token-len|crates/platform-server/src/config.rs|admin_token\.len\(\) < MIN_ADMIN_TOKEN_LEN	admin_token.len() > MIN_ADMIN_TOKEN_LEN|platform-attacks|fuzz|config_refuses_garbage_values"
   # --- headers ---
-  "anonymous-refused|crates/platform-server/src/auth.rs|_ => ApiError::Unauthorized\.into_response\(\),	_ => next.run(request).await,|platform-attacks|headers|forwarding_headers_do_not_elevate_an_anonymous_request"
+  "anonymous-refused|crates/platform-server/src/auth.rs|_ => ApiError::Unauthorized\.into_response\(\),	_ => { let _ = ApiError::Unauthorized.into_response(); next.run(request).await },|platform-attacks|headers|forwarding_headers_do_not_elevate_an_anonymous_request"
   "request-id-check|crates/platform-server/src/middleware.rs|\(1\.\.=MAX_REQUEST_ID_LEN\)\.contains\(&value\.len\(\)\)	true|platform-attacks|headers|a_valid_shaped_spoofed_request_id_is_propagated_and_an_invalid_one_replaced"
   # --- ratelimit ---
   "shed-gate|crates/platform-server/src/middleware.rs|try_acquire\(\)	try_acquire_many(0)|platform-attacks|ratelimit|the_shed_gate_cannot_be_evaded_by_spoofed_client_headers"
@@ -152,7 +152,7 @@ mutations=(
   "idempotency-key-shape|crates/platform-server/src/handlers.rs|is_ascii_graphic	is_ascii|platform-attacks|replay|malformed_idempotency_keys_are_refused"
   # --- ssrf ---
   "known-fields|crates/platform-domain/src/plan.rs|deny_unknown_fields	default|platform-attacks|ssrf|desired_state_refuses_every_smuggled_url_shape"
-  "name-charset|crates/platform-domain/src/ids.rs|b\.is_ascii_lowercase\(\) \x7c\x7c b\.is_ascii_digit\(\) \x7c\x7c b == b'_'	true|platform-attacks|ssrf|desired_state_refuses_every_smuggled_url_shape"
+  "name-charset|crates/platform-domain/src/ids.rs|b\.is_ascii_lowercase\(\) \x7c\x7c b\.is_ascii_digit\(\) \x7c\x7c b == b'_'	b.is_ascii()|platform-attacks|ssrf|desired_state_refuses_every_smuggled_url_shape"
   "project-id-parse|crates/platform-server/src/handlers.rs|ProjectId::parse\(raw\)\.map_err\(\x7ce\x7c ApiError::Invalid\(e\.to_string\(\)\)\)	Ok(ProjectId::parse(raw).unwrap())|platform-attacks|ssrf|a_url_shaped_project_or_operation_is_never_a_target"
   # --- tenant ---
   "project-scope|crates/platform-db/src/desired.rs|WHERE project = \\\$1	WHERE (project = \$1 OR TRUE)|platform-attacks|tenant|another_projects_state_is_not_visible"
