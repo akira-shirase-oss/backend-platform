@@ -44,6 +44,7 @@ struct RoleFacts {
     database_create_or_temp: bool,
     schema_create: bool,
     events_rewrite: bool,
+    audit_rewrite: bool,
 }
 
 /// Checks the role `pool` connects as.
@@ -60,7 +61,10 @@ pub async fn ensure_runtime_privileges(pool: &PgPool) -> Result<(), PrivilegeErr
                 has_schema_privilege('public', 'CREATE') AS schema_create,
                 has_table_privilege('operation_events', 'UPDATE')
                     OR has_table_privilege('operation_events', 'DELETE')
-                    OR has_table_privilege('operation_events', 'TRUNCATE') AS events_rewrite
+                    OR has_table_privilege('operation_events', 'TRUNCATE') AS events_rewrite,
+                has_table_privilege('audit_events', 'UPDATE')
+                    OR has_table_privilege('audit_events', 'DELETE')
+                    OR has_table_privilege('audit_events', 'TRUNCATE') AS audit_rewrite
            FROM pg_roles r WHERE r.rolname = current_user",
     )
     .fetch_one(pool)
@@ -84,6 +88,10 @@ pub async fn ensure_runtime_privileges(pool: &PgPool) -> Result<(), PrivilegeErr
         (
             facts.events_rewrite,
             "UPDATE, DELETE or TRUNCATE on operation_events",
+        ),
+        (
+            facts.audit_rewrite,
+            "UPDATE, DELETE or TRUNCATE on audit_events",
         ),
     ];
     if let Some((_, what)) = too_broad.into_iter().find(|(has, _)| *has) {

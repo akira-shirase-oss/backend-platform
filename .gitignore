@@ -1,2 +1,5 @@
 /target
 /perf/results/raw-*.json
+/apps/console/node_modules
+/apps/console/.svelte-kit
+/apps/console/build

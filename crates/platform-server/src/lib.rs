@@ -10,6 +10,7 @@
 
 pub mod auth;
 pub mod config;
+pub mod console;
 pub mod error;
 pub mod handlers;
 pub mod middleware;
@@ -57,11 +58,15 @@ impl AppState {
 /// The router with the whole middleware stack.
 pub fn app(config: &Config, state: AppState) -> Router {
     let v1 = Router::new()
+        .route("/projects", get(handlers::list_projects))
         .route("/projects/{project}/desired", put(handlers::put_desired))
         .route("/projects/{project}", get(handlers::project_status))
+        .route("/operations", get(handlers::list_operations))
         .route("/operations/{id}", get(handlers::get_operation))
+        .route("/operations/{id}/events", get(handlers::operation_events))
         .route("/operations/{id}/retry", post(handlers::retry_operation))
         .route("/operation-counts", get(handlers::operation_counts))
+        .route("/audit", get(handlers::list_audit))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::require_admin,
@@ -71,10 +76,13 @@ pub fn app(config: &Config, state: AppState) -> Router {
             middleware::shed_load,
         ));
     // ATTACK(no-fallback)
-    let router = Router::new()
+    let mut router = Router::new()
         .route("/livez", get(handlers::livez))
         .route("/readyz", get(handlers::readyz))
         .nest("/v1", v1)
         .with_state(state);
+    if let Some(dir) = config.console_dir.as_deref() {
+        router = console::mount(router, dir);
+    }
     middleware::apply(router, config)
 }

@@ -4,10 +4,12 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use platform_domain::{DesiredState, OperationId, Plan, ProjectId};
+use platform_db::AuditOutcome;
+use platform_domain::{DesiredState, OperationId, OperationState, Plan, ProjectId};
+use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -91,6 +93,30 @@ pub async fn put_desired(
         OperationId(Uuid::now_v7()),
     )
     .await?;
+    let outcome = if admitted.replayed {
+        AuditOutcome::Replayed
+    } else {
+        AuditOutcome::Accepted
+    };
+    let target = admitted.operation_id.to_string();
+    let detail = format!(
+        "revision {} ({} steps)",
+        admitted.revision,
+        plan.resources.len()
+    );
+    if let Err(err) = platform_db::audit::record(
+        &state.db,
+        "admin",
+        "put_desired",
+        Some(&project),
+        Some(&target),
+        outcome,
+        Some(&detail),
+    )
+    .await
+    {
+        tracing::warn!(cause = platform_db::chain(&err), "audit write failed");
+    }
     let location = format!("/v1/operations/{}", admitted.operation_id);
     let body = json!({
         "operation_id": admitted.operation_id,
@@ -137,7 +163,116 @@ pub async fn retry_operation(
 ) -> Result<Response, ApiError> {
     let id = operation_id(&id)?;
     platform_db::log::retry(&state.db, id).await?;
+    let target = id.to_string();
+    if let Err(err) = platform_db::audit::record(
+        &state.db,
+        "admin",
+        "retry_operation",
+        None,
+        Some(&target),
+        AuditOutcome::Accepted,
+        Some("partial operation retried"),
+    )
+    .await
+    {
+        tracing::warn!(cause = platform_db::chain(&err), "audit write failed");
+    }
     Ok((StatusCode::ACCEPTED, Json(json!({ "operation_id": id }))).into_response())
+}
+
+/// Query parameters for `GET /v1/projects`.
+#[derive(Debug, Deserialize)]
+pub struct ListProjectsQuery {
+    /// Max projects to return (clamped to `1..=100`).
+    pub limit: Option<i64>,
+}
+
+/// `GET /v1/projects`: bounded list of projects with desired vs observed counts.
+pub async fn list_projects(
+    State(state): State<AppState>,
+    Query(query): Query<ListProjectsQuery>,
+) -> Result<Response, ApiError> {
+    let limit = query.limit.unwrap_or(50);
+    let projects = platform_db::list_projects(&state.db, limit).await?;
+    Ok(Json(json!({ "projects": projects })).into_response())
+}
+
+/// Query parameters for `GET /v1/operations`.
+#[derive(Debug, Deserialize)]
+pub struct ListOperationsQuery {
+    /// Optional project filter.
+    pub project: Option<String>,
+    /// Optional state filter (`pending`, `running`, `succeeded`, `partial`).
+    pub state: Option<String>,
+    /// Max operations to return (clamped to `1..=100`).
+    pub limit: Option<i64>,
+}
+
+/// `GET /v1/operations`: bounded list of recent operations across projects.
+pub async fn list_operations(
+    State(state): State<AppState>,
+    Query(query): Query<ListOperationsQuery>,
+) -> Result<Response, ApiError> {
+    let project = match query.project.as_deref().filter(|s| !s.is_empty()) {
+        Some(raw) => Some(project_id(raw)?),
+        None => None,
+    };
+    let op_state = match query.state.as_deref().filter(|s| !s.is_empty()) {
+        Some(raw) => Some(
+            OperationState::parse(raw)
+                .ok_or_else(|| ApiError::Invalid(format!("unknown operation state `{raw}`")))?,
+        ),
+        None => None,
+    };
+    let limit = query.limit.unwrap_or(50);
+    let operations = platform_db::log::list(&state.db, project.as_ref(), op_state, limit).await?;
+    Ok(Json(json!({ "operations": operations })).into_response())
+}
+
+/// Query parameters for `GET /v1/operations/{id}/events`.
+#[derive(Debug, Deserialize)]
+pub struct OperationEventsQuery {
+    /// Max events to return (clamped to `1..=200`).
+    pub limit: Option<i64>,
+}
+
+/// `GET /v1/operations/{id}/events`: append-only event timeline for an operation.
+pub async fn operation_events(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<OperationEventsQuery>,
+) -> Result<Response, ApiError> {
+    let id = operation_id(&id)?;
+    let limit = query.limit.unwrap_or(platform_db::MAX_EVENTS_LIMIT);
+    let events = platform_db::log::events(&state.db, id, limit)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    Ok(Json(json!({ "operation_id": id, "events": events })).into_response())
+}
+
+/// Query parameters for `GET /v1/audit`.
+#[derive(Debug, Deserialize)]
+pub struct ListAuditQuery {
+    /// Optional project filter.
+    pub project: Option<String>,
+    /// Max audit events to return (clamped to `1..=100`).
+    pub limit: Option<i64>,
+}
+
+/// `GET /v1/audit`: bounded append-only admin audit log.
+pub async fn list_audit(
+    State(state): State<AppState>,
+    Query(query): Query<ListAuditQuery>,
+) -> Result<Response, ApiError> {
+    let project = match query.project.as_deref().filter(|s| !s.is_empty()) {
+        Some(raw) => Some(project_id(raw)?),
+        None => None,
+    };
+    let limit = query
+        .limit
+        .unwrap_or(platform_db::audit::DEFAULT_AUDIT_LIMIT);
+    let events = platform_db::audit::list(&state.db, project.as_ref(), limit).await?;
+    Ok(Json(json!({ "events": events })).into_response())
 }
 
 /// `GET /v1/operation-counts`: operations by state (the load run's convergence check).

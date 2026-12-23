@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<meta name="color-scheme" content="light dark" />
+		<title>Backend Platform · Console</title>
+		<style>
+			html { background: #f8fafc; color-scheme: light; }
+			html.dark { background: #09090b; color-scheme: dark; }
+		</style>
+		<script>
+			try {
+				var t = localStorage.getItem('bp-theme');
+				if (t === 'dark' || (!t && matchMedia('(prefers-color-scheme: dark)').matches)) {
+					document.documentElement.classList.add('dark');
+				}
+			} catch (e) {}
+		</script>
+		%sveltekit.head%
+	</head>
+	<body class="bg-slate-50 text-slate-900 antialiased dark:bg-zinc-950 dark:text-zinc-100">
+		<div class="min-h-screen">%sveltekit.body%</div>
+	</body>
+</html>

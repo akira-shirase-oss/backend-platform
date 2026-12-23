@@ -2,6 +2,7 @@
 //! There is deliberately no provider setting here (T1).
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// A secret that never prints.
@@ -61,6 +62,8 @@ pub struct Config {
     pub log_filter: String,
     /// Log format.
     pub log_format: LogFormat,
+    /// Optional built static console SPA directory, mounted at `/console`.
+    pub console_dir: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -78,6 +81,7 @@ impl Default for Config {
             shutdown_grace: Duration::from_millis(10_000),
             log_filter: "info".to_owned(),
             log_format: LogFormat::Text,
+            console_dir: None,
         }
     }
 }
@@ -167,6 +171,7 @@ impl Config {
             )),
             log_filter: var("BP_LOG").unwrap_or(defaults.log_filter),
             log_format,
+            console_dir: var("BP_CONSOLE_DIR").map(PathBuf::from),
         };
         if !(1..=1 << 20).contains(&config.max_body_bytes) {
             errors.push("BP_MAX_BODY_BYTES must be 1 to 1048576".to_owned());

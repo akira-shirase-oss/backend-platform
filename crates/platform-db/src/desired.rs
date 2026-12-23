@@ -222,3 +222,84 @@ pub async fn project_status(
         latest_operation,
     }))
 }
+
+/// Maximum projects returned by one list call.
+pub const MAX_PROJECTS_LIMIT: i64 = 100;
+
+/// Summary of one project in the fleet view, joining desired intent with observed count
+/// and the latest operation state.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectListItem {
+    /// Project id.
+    pub project: String,
+    /// Latest desired revision.
+    pub desired_revision: i64,
+    /// Number of planned resources in the desired spec.
+    pub desired_count: usize,
+    /// Number of resources currently recorded as observed by providers.
+    pub observed_count: i64,
+    /// Latest operation id, if any.
+    pub latest_operation_id: Option<Uuid>,
+    /// Latest operation state (`pending`, `running`, `succeeded`, `partial`).
+    pub latest_operation_state: Option<String>,
+    /// When desired state was last written.
+    #[serde(serialize_with = "time::serde::rfc3339::serialize")]
+    pub updated_at: OffsetDateTime,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct ProjectListRow {
+    project: String,
+    desired_revision: i64,
+    spec: serde_json::Value,
+    observed_count: i64,
+    latest_operation_id: Option<Uuid>,
+    latest_operation_state: Option<String>,
+    updated_at: OffsetDateTime,
+}
+
+/// Lists projects newest-updated first, bounded to `1..=MAX_PROJECTS_LIMIT`.
+pub async fn list_projects(pool: &PgPool, limit: i64) -> Result<Vec<ProjectListItem>, DbError> {
+    let limit = limit.clamp(1, MAX_PROJECTS_LIMIT);
+    let rows = sqlx::query_as::<_, ProjectListRow>(
+        "SELECT d.project,
+                d.revision AS desired_revision,
+                d.spec,
+                (SELECT count(*) FROM observed_resources r WHERE r.project = d.project) AS observed_count,
+                o.id AS latest_operation_id,
+                o.state AS latest_operation_state,
+                d.updated_at
+           FROM desired_states d
+           LEFT JOIN LATERAL (
+                SELECT id, state FROM operations
+                 WHERE project = d.project
+                 ORDER BY seq DESC
+                 LIMIT 1
+           ) o ON true
+          ORDER BY d.updated_at DESC, d.project ASC
+          LIMIT $1",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let project_id =
+            ProjectId::parse(&row.project).map_err(|e| DbError::Corrupt(e.to_string()))?;
+        let desired: DesiredState = serde_json::from_value(row.spec)
+            .map_err(|e| DbError::Corrupt(format!("desired spec: {e}")))?;
+        let desired_count = Plan::build(&project_id, &desired)
+            .map(|p| p.resources.len())
+            .map_err(|e| DbError::Corrupt(format!("plan build: {e}")))?;
+        out.push(ProjectListItem {
+            project: row.project,
+            desired_revision: row.desired_revision,
+            desired_count,
+            observed_count: row.observed_count,
+            latest_operation_id: row.latest_operation_id,
+            latest_operation_state: row.latest_operation_state,
+            updated_at: row.updated_at,
+        });
+    }
+    Ok(out)
+}

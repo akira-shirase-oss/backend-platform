@@ -11,6 +11,7 @@
 //! No transaction here ever spans a provider call: the worker commits intent (a begun
 //! attempt) before it calls a provider, and records the result in a later statement.
 
+pub mod audit;
 pub mod bootstrap;
 pub mod desired;
 pub mod error;
@@ -23,11 +24,16 @@ mod rows;
 #[cfg(feature = "test-support")]
 pub mod testing;
 
+pub use audit::{AuditEvent, AuditOutcome};
 pub use desired::{
-    Admitted, MAX_IN_FLIGHT_PER_PROJECT, ObservedRow, ProjectStatus, project_status, put_desired,
+    Admitted, MAX_IN_FLIGHT_PER_PROJECT, MAX_PROJECTS_LIMIT, ObservedRow, ProjectListItem,
+    ProjectStatus, list_projects, project_status, put_desired,
 };
 pub use error::{AdmitError, DbError, chain};
-pub use log::{Claimed, Lease, OperationCounts, OperationSummary, RetryError, StepView};
+pub use log::{
+    Claimed, Lease, MAX_EVENTS_LIMIT, MAX_OPERATIONS_LIMIT, OperationCounts, OperationEventRow,
+    OperationListItem, OperationSummary, RetryError, StepView,
+};
 pub use pool::{PoolSettings, connect_lazy, connect_options};
 
 /// The embedded migrations.

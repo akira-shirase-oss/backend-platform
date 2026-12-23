@@ -68,4 +68,13 @@ fi
 if (( fail )); then
   exit 1
 fi
-echo "architecture ok: platform-domain has none of [$domain_banned] ($(wc -l <<<"$tree" | tr -d ' ') crates) and no I/O in its source; $server_note"
+console_note="no console present yet"
+if [[ -d apps/console/src ]]; then
+  if grep -rnE "from ['\"](pg|postgres|@neondatabase|mysql2|better-sqlite3|drizzle-orm|@prisma/client)['\"]" apps/console/src >/dev/null; then
+    echo "error: apps/console must never import a database client (AGENTS.md frontend rule):" >&2
+    grep -rnE "from ['\"](pg|postgres|@neondatabase|mysql2|better-sqlite3|drizzle-orm|@prisma/client)['\"]" apps/console/src >&2 || true
+    exit 1
+  fi
+  console_note="apps/console imports no database client"
+fi
+echo "architecture ok: platform-domain has none of [$domain_banned] ($(wc -l <<<"$tree" | tr -d ' ') crates) and no I/O in its source; $server_note; $console_note"

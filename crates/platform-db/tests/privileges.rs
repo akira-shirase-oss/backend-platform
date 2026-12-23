@@ -135,3 +135,58 @@ async fn schema_functions_pin_their_search_path() {
     );
     db.cleanup().await;
 }
+
+/// The runtime role cannot rewrite or delete rows in `audit_events`, and replica mode
+/// cannot silence its triggers (T5).
+#[tokio::test]
+async fn audit_events_is_strictly_append_only() {
+    let db = TestDb::new().await;
+    platform_db::audit::record(
+        &db.pool,
+        "admin",
+        "put_desired",
+        None,
+        Some("op-1"),
+        platform_db::AuditOutcome::Accepted,
+        Some("seeded"),
+    )
+    .await
+    .unwrap();
+    let bypasses: [&[&'static str]; 4] = [
+        &["UPDATE audit_events SET action = 'forged'"],
+        &["DELETE FROM audit_events"],
+        &["TRUNCATE audit_events"],
+        &[
+            "SET LOCAL session_replication_role = replica",
+            "UPDATE audit_events SET action = 'forged'",
+        ],
+    ];
+    for statements in bypasses {
+        let mut tx = db.pool.begin().await.unwrap();
+        let mut refused = false;
+        for statement in statements {
+            if sqlx::query(*statement).execute(&mut *tx).await.is_err() {
+                refused = true;
+                break;
+            }
+        }
+        let _ = tx.rollback().await;
+        assert!(refused, "runtime role rewrote audit_events: {statements:?}");
+    }
+    let admin = db.connect_as(Role::Admin).await;
+    let mut tx = admin.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query("DELETE FROM audit_events")
+            .execute(&mut *tx)
+            .await
+            .is_err(),
+        "replica mode must not silence audit_events triggers"
+    );
+    let _ = tx.rollback().await;
+    admin.close().await;
+    db.cleanup().await;
+}

@@ -391,3 +391,229 @@ async fn no_secret_reaches_the_server_logs() {
     platform_db::logcheck::assert_no_leaks(&text, &[TOKEN, "hunter2-secret", "k-1"], "server logs");
     db.cleanup().await;
 }
+
+/// Fleet listing, operation listing + filters, operation event timeline, and append-only
+/// audit log all require admin auth, validate filters, and report honest state.
+#[tokio::test]
+async fn projects_operations_events_and_audit_endpoints_work_and_enforce_auth() {
+    let db = TestDb::new().await;
+    let r = router(&db);
+
+    // Anonymous requests to every new route are refused with 401.
+    for path in [
+        "/v1/projects",
+        "/v1/operations",
+        "/v1/audit",
+        "/v1/operations/018f2f0e-3c1a-7cc0-9e1e-3f1f6b7f9a01/events",
+    ] {
+        let resp = r
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "route {path}");
+    }
+
+    // Seed two projects; replay one write with an idempotency key.
+    let (s1, _, op1) = call(
+        &r,
+        "PUT",
+        "/v1/projects/shop/desired",
+        Some(starter()),
+        &[("idempotency-key", "seed-shop-1")],
+    )
+    .await;
+    assert_eq!(s1, StatusCode::ACCEPTED);
+    let (s1_replay, _, _) = call(
+        &r,
+        "PUT",
+        "/v1/projects/shop/desired",
+        Some(starter()),
+        &[("idempotency-key", "seed-shop-1")],
+    )
+    .await;
+    assert_eq!(s1_replay, StatusCode::ACCEPTED);
+    let (s2, _, op2) = call(
+        &r,
+        "PUT",
+        "/v1/projects/blog/desired",
+        Some(json!({"buckets": ["uploads"]})),
+        &[],
+    )
+    .await;
+    assert_eq!(s2, StatusCode::ACCEPTED);
+
+    // GET /v1/projects lists both projects with planned vs observed counts.
+    let (status, _, body) = call(&r, "GET", "/v1/projects", None, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let projects = body["projects"].as_array().unwrap();
+    assert_eq!(projects.len(), 2);
+    let shop = projects.iter().find(|p| p["project"] == "shop").unwrap();
+    assert_eq!(shop["desired_revision"], json!(1));
+    assert_eq!(shop["desired_count"], json!(5));
+    assert_eq!(shop["observed_count"], json!(0));
+    assert_eq!(shop["latest_operation_state"], json!("pending"));
+
+    // GET /v1/operations supports project and state filters and refuses invalid ones.
+    let (status, _, body) = call(
+        &r,
+        "GET",
+        "/v1/operations?project=blog&state=pending",
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let ops = body["operations"].as_array().unwrap();
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0]["id"], op2["operation_id"]);
+    assert_eq!(ops[0]["step_count"], json!(1));
+    assert_eq!(ops[0]["done_count"], json!(0));
+
+    let (bad_state, _, _) = call(&r, "GET", "/v1/operations?state=bogus", None, &[]).await;
+    assert_eq!(bad_state, StatusCode::BAD_REQUEST);
+
+    // GET /v1/operations/{id}/events returns the append-only timeline, 404 for unknown id.
+    let op1_id = op1["operation_id"].as_str().unwrap();
+    let (status, _, body) = call(
+        &r,
+        "GET",
+        &format!("/v1/operations/{op1_id}/events"),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let events = body["events"].as_array().unwrap();
+    assert!(!events.is_empty() && events[0]["event"] == json!("created"));
+
+    let (missing, _, _) = call(
+        &r,
+        "GET",
+        "/v1/operations/018f2f0e-3c1a-7cc0-9e1e-3f1f6b7f9a01/events",
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(missing, StatusCode::NOT_FOUND);
+
+    // GET /v1/audit records accepted and replayed writes and filters by project.
+    let (status, _, body) = call(&r, "GET", "/v1/audit?project=shop", None, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let audit = body["events"].as_array().unwrap();
+    assert_eq!(audit.len(), 2);
+    assert_eq!(audit[0]["outcome"], json!("replayed"));
+    assert_eq!(audit[1]["outcome"], json!("accepted"));
+    assert_eq!(audit[0]["action"], json!("put_desired"));
+
+    db.cleanup().await;
+}
+
+/// Static console serving (`BP_CONSOLE_DIR`): redirects `/` to `/console/`, serves static
+/// files and SPA fallback with SHA-256 CSP, refuses path traversal and missing assets.
+#[tokio::test]
+async fn console_serving_enforces_csp_spa_fallback_and_path_bounds() {
+    let db = TestDb::new().await;
+    let dir = std::env::temp_dir().join(format!("bp-console-test-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(dir.join("_app")).unwrap();
+    let html = "<!doctype html><html><head><script>console.log('boot')</script></head><body>console</body></html>";
+    std::fs::write(dir.join("index.html"), html).unwrap();
+    std::fs::write(dir.join("_app/main.js"), "export const ok = true;").unwrap();
+
+    let mut cfg = config();
+    cfg.console_dir = Some(dir.clone());
+    let r = app(&cfg, AppState::new(&cfg, db.pool.clone()).unwrap());
+
+    // Root redirects to /console/
+    let root = r
+        .clone()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(root.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(root.headers()[header::LOCATION], "/console/");
+
+    // /console/ serves index.html with SHA-256 CSP and hardening headers.
+    let index = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/console/")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(index.status(), StatusCode::OK);
+    let csp = index.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap();
+    assert!(csp.contains("default-src 'none'"), "csp: {csp}");
+    assert!(csp.contains("'sha256-"), "inline script hashed: {csp}");
+    assert_eq!(index.headers()[header::X_FRAME_OPTIONS], "DENY");
+    assert_eq!(index.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+
+    // Static asset served with JS content-type.
+    let js = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/console/_app/main.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(js.status(), StatusCode::OK);
+    assert!(
+        js.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/javascript")
+    );
+
+    // Client-side SPA route falls back to index.html; missing .js returns 404.
+    let spa = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/console/projects/shop")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(spa.status(), StatusCode::OK);
+
+    let missing_js = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/console/_app/missing.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_js.status(), StatusCode::NOT_FOUND);
+
+    // Path traversal never escapes console_dir.
+    let escape = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/console/..%2f..%2fetc%2fpasswd")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let escape_bytes = escape.into_body().collect().await.unwrap().to_bytes();
+    assert!(
+        !String::from_utf8_lossy(&escape_bytes).contains("root:"),
+        "traversal must not read host files"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    db.cleanup().await;
+}

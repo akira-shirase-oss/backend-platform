@@ -411,6 +411,112 @@ pub struct OperationCounts {
     pub partial: i64,
 }
 
+/// Maximum operations returned by one list call.
+pub const MAX_OPERATIONS_LIMIT: i64 = 100;
+/// Maximum operation events returned by one timeline call.
+pub const MAX_EVENTS_LIMIT: i64 = 200;
+
+/// Compact operation row for fleet and per-project operation lists.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct OperationListItem {
+    /// Operation id.
+    pub id: Uuid,
+    /// Project id.
+    pub project: String,
+    /// Desired revision reconciled.
+    pub revision: i64,
+    /// Retry round (0 for initial attempt).
+    pub round: i32,
+    /// Current state (`pending`, `running`, `succeeded`, `partial`).
+    pub state: String,
+    /// Total planned steps.
+    pub step_count: i64,
+    /// Steps currently done.
+    pub done_count: i64,
+    /// Created timestamp.
+    #[serde(serialize_with = "time::serde::rfc3339::serialize")]
+    pub created_at: OffsetDateTime,
+    /// Updated timestamp.
+    #[serde(serialize_with = "time::serde::rfc3339::serialize")]
+    pub updated_at: OffsetDateTime,
+}
+
+/// Lists operations newest first, optionally filtered by project and/or state.
+pub async fn list(
+    pool: &PgPool,
+    project: Option<&ProjectId>,
+    state: Option<OperationState>,
+    limit: i64,
+) -> Result<Vec<OperationListItem>, DbError> {
+    let limit = limit.clamp(1, MAX_OPERATIONS_LIMIT);
+    let rows = sqlx::query_as::<_, OperationListItem>(
+        "SELECT o.id, o.project, o.revision, o.round, o.state,
+                (SELECT count(*) FROM operation_steps s WHERE s.operation_id = o.id) AS step_count,
+                (SELECT count(*) FROM operation_steps s WHERE s.operation_id = o.id AND s.state = 'done') AS done_count,
+                o.created_at, o.updated_at
+           FROM operations o
+          WHERE ($1::text IS NULL OR o.project = $1)
+            AND ($2::text IS NULL OR o.state = $2)
+          ORDER BY o.seq DESC
+          LIMIT $3",
+    )
+    .bind(project.map(ProjectId::as_str))
+    .bind(state.map(OperationState::as_str))
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// One append-only event recorded on an operation.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct OperationEventRow {
+    /// Sequence id.
+    pub id: i64,
+    /// Step position, or `None` for operation-level events (`created`, `claimed`, `retried`, `succeeded`, `partial`).
+    pub position: Option<i16>,
+    /// Event label.
+    pub event: String,
+    /// Step attempt count at the time of the event, if any.
+    pub attempts: Option<i16>,
+    /// Bounded detail (error class or retry round), if any.
+    pub detail: Option<String>,
+    /// Fencing lease token of the worker that wrote the event, if any.
+    pub lease_token: Option<i64>,
+    /// Timestamp.
+    #[serde(serialize_with = "time::serde::rfc3339::serialize")]
+    pub at: OffsetDateTime,
+}
+
+/// Reads an operation's append-only events in chronological order, or `None` if no such
+/// operation exists.
+pub async fn events(
+    pool: &PgPool,
+    id: OperationId,
+    limit: i64,
+) -> Result<Option<Vec<OperationEventRow>>, DbError> {
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM operations WHERE id = $1)")
+        .bind(id.0)
+        .fetch_one(pool)
+        .await?;
+    if !exists {
+        return Ok(None);
+    }
+    let limit = limit.clamp(1, MAX_EVENTS_LIMIT);
+    let rows = sqlx::query_as::<_, OperationEventRow>(
+        "SELECT id, position, event, attempts, detail, lease_token, at
+           FROM operation_events
+          WHERE operation_id = $1
+          ORDER BY id ASC
+          LIMIT $2",
+    )
+    .bind(id.0)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(Some(rows))
+}
+
 /// Counts operations by state.
 pub async fn counts(pool: &PgPool) -> Result<OperationCounts, DbError> {
     let rows =
