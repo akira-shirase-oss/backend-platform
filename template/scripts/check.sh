@@ -4,11 +4,11 @@
 #
 #   scripts/check.sh
 #
-# Toolchain pin, formatting, Clippy with warnings denied, the architecture, pin and results
-# checks (each shown able to fail), the host layer's checks, every test against PostgreSQL
+# Toolchain pin, formatting, Clippy with warnings denied, the architecture, pin, port-band,
+# workflow-YAML and results checks (each shown able to fail), the host layer's checks, every test against PostgreSQL
 # (the local stack starts when STARTER_TEST_DATABASE_URL is unset), the restore drills with
-# their controls and the upgrade rehearsal, then cargo-deny. The limit proofs
-# (scripts/prove-limits.sh) run as their own CI job.
+# their controls and the upgrade rehearsal, then cargo-deny. The limit and attack proofs
+# (scripts/prove-limits.sh, scripts/prove-attacks.sh) run as their own CI jobs.
 #
 # Needs: the pinned toolchain through rustup, docker (or STARTER_TEST_DATABASE_URL), and
 # cargo-deny (skipped with a note when absent; CI always runs it).
@@ -32,6 +32,12 @@ step "every script explains itself (--help) and refuses unknown arguments"
 scripts/test-help.sh
 
 step "architecture, and that each rule can fail"
+# cargo tree reads dependency manifests: fetch the locked set for the real build targets
+# (the check no longer asks for `all`, so wasm-only deps are never needed).
+cargo fetch --locked --quiet \
+  --target aarch64-apple-darwin \
+  --target x86_64-unknown-linux-gnu \
+  --target x86_64-pc-windows-msvc
 scripts/check-architecture.sh
 expect_failure() {
   if env "$@" scripts/check-architecture.sh >/dev/null 2>&1; then
@@ -49,19 +55,89 @@ scripts/check-pins.sh
 sample="$(mktemp)"
 for unpinned in 'services:\n  db:\n    image: postgres:18\n' 'steps:\n  - uses: actions/checkout@v7\n'; do
   printf '%b' "$unpinned" >"$sample"
-  if scripts/check-pins.sh "$sample" >/dev/null 2>&1; then
-    echo "error: the pin check did not catch: $unpinned" >&2
+  status=0
+  scripts/check-pins.sh "$sample" >/dev/null 2>&1 || status=$?
+  if [ "$status" -ne 1 ]; then
+    echo "error: the pin check did not catch: $unpinned (exit $status)" >&2
     rm -f "$sample"
     exit 1
   fi
 done
 rm -f "$sample"
 
+# The copy's port band: every port it binds stays inside it (docs/COPYING.md). A copy
+# must leave the template's default band — it is the platform's own, so two copies on
+# one machine would otherwise share it; any OVERLAP with 61400-61499 is refused, not
+# just the exact band. TEMPLATE_ORIGIN exists only in a copy — its port-band is the
+# band the copier reserved, and scripts/port-band must still match it.
+if [ -f TEMPLATE_ORIGIN ]; then
+  origin_band="$(sed -n 's/^port-band:[[:space:]]*//p' TEMPLATE_ORIGIN | head -1)"
+  copy_band="$(cat scripts/port-band)"
+  for b in "$origin_band" "$copy_band"; do
+    [[ "$b" =~ ^[0-9]{2,5}-[0-9]{2,5}$ ]] || {
+      echo "error: band '$b' is not <low>-<high> (TEMPLATE_ORIGIN vs scripts/port-band)" >&2
+      exit 2
+    }
+  done
+  [ "$copy_band" = "$origin_band" ] || {
+    echo "error: scripts/port-band is $copy_band but TEMPLATE_ORIGIN reserved $origin_band" >&2
+    exit 2
+  }
+  band_low="${copy_band%%-*}" band_high="${copy_band##*-}"
+  if (( 10#$band_low <= 61499 && 10#$band_high >= 61400 )); then
+    echo "error: band $copy_band overlaps the platform's own 61400-61499 (docs/COPYING.md)" >&2
+    exit 2
+  fi
+fi
+# The out-of-band probes reach the sample file through printf %s, so this script itself
+# holds no offending literal for the check to flag.
+port_band="${PORT_BAND:-$(cat scripts/port-band)}"
+step "ports inside the band $port_band, and the check can fail"
+PORT_BAND="$port_band" scripts/check-ports.sh
+band_low="${port_band%%-*}" band_high="${port_band##*-}"
+sample="$(mktemp)"
+for bad in "  - \"$((band_low - 1)):5432\"" 'port=8080'; do
+  printf '%s\n' "$bad" >"$sample"
+  status=0
+  PORT_BAND="$port_band" scripts/check-ports.sh "$sample" >/dev/null 2>&1 || status=$?
+  if [ "$status" -ne 1 ]; then
+    echo "error: the port check did not catch: $bad (exit $status)" >&2
+    rm -f "$sample"
+    exit 1
+  fi
+done
+for n in $((band_low - 1)) $((band_high + 1)); do
+  printf 'echo http://127.0.0.1:%s/livez\n' "$n" >"$sample"
+  status=0
+  PORT_BAND="$port_band" scripts/check-ports.sh "$sample" >/dev/null 2>&1 || status=$?
+  if [ "$status" -ne 1 ]; then
+    echo "error: the port check did not catch a loopback port $n outside the band (exit $status)" >&2
+    rm -f "$sample"
+    exit 1
+  fi
+done
+rm -f "$sample"
+
+step "workflow files parse with no duplicate keys, and the check can fail"
+scripts/check-workflows.sh
+sample="$(mktemp)"
+printf 'jobs:\n  build:\n    steps: []\n  build:\n    steps: []\n' >"$sample"
+status=0
+scripts/check-workflows.sh "$sample" >/dev/null 2>&1 || status=$?
+if [ "$status" -ne 1 ]; then
+  echo "error: the workflow check passed a duplicate key (exit $status)" >&2
+  rm -f "$sample"
+  exit 1
+fi
+rm -f "$sample"
+
 step "results name no host, and the check can fail"
 scripts/check-results.sh
 printf '{"machine":{"path":"/home/someone/x"}}\n' >"$sample"
-if scripts/check-results.sh "$sample" >/dev/null 2>&1; then
-  echo "error: the results check passed a home path" >&2
+status=0
+scripts/check-results.sh "$sample" >/dev/null 2>&1 || status=$?
+if [ "$status" -ne 1 ]; then
+  echo "error: the results check passed a home path (exit $status)" >&2
   rm -f "$sample"
   exit 1
 fi
@@ -87,6 +163,9 @@ if [ -z "${STARTER_TEST_DATABASE_URL:-}" ]; then
 fi
 export STARTER_TEST_DATABASE_URL
 cargo test --workspace --locked
+
+step "fuzz smoke: every parser of outside input (seed corpus + bounded cases)"
+scripts/fuzz-smoke.sh --cases "${PROPTEST_CASES:-512}"
 
 step "drills: PostgreSQL and SQLite restore, their controls, the upgrade rehearsal"
 # A pinned age installed into this copy's target (scripts/install-age.sh target/tools/bin).

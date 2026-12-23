@@ -32,25 +32,60 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -x "$server" ] && [ -x "$cli" ] && [ -f "$handler" ] || { echo "usage: journal-restore.sh --server BIN --cli BIN --handler PATH" >&2; exit 2; }
+# Validate before any arithmetic: $((port + 1)) on 'a[$(cmd)]' would run the command.
+case "$port" in ''|*[!0-9]*) echo "error: not a port number: $port" >&2; exit 2 ;; esac
+hport=$((port + 1)) rport=$((port + 2))
+band="$(cat scripts/port-band)"
+[[ "$band" =~ ^[1-9][0-9]{1,4}-[1-9][0-9]{1,4}$ ]] || { echo "error: scripts/port-band must be <low>-<high>, got '$band'" >&2; exit 2; }
+band_low="${band%%-*}" band_high="${band##*-}"
+for p in "$port" "$hport" "$rport"; do
+  if ! { [[ $p =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$p >= 10#$band_low && 10#$p <= 10#$band_high )); }; then
+    echo "error: $p is outside this project's port band $band_low-$band_high (--port)" >&2
+    exit 2
+  fi
+done
 drill_begin journal-restore "$out"
 DURABLE_API_KEY="$(python3 -I -c 'import secrets; print(secrets.token_hex(32))')"
 export DURABLE_API_KEY
-hport=$((port + 1)) rport=$((port + 2))
 pids=()
 cleanup() {
   for pid in ${pids[@]+"${pids[@]}"}; do kill "$pid" 2>/dev/null || true; done
   rm -rf "$DRILL_WORK"
 }
 trap cleanup EXIT
-healthy() { for _ in $(seq 1 120); do curl -sf "http://127.0.0.1:$1/health" >/dev/null 2>&1 && return 0; sleep 0.25; done; return 1; }
+# healthy PORT PID: the liveness check comes BEFORE /health — a dead child can
+# mean the port was already someone else's, whose /health would keep answering.
+healthy() {
+  for _ in $(seq 1 120); do
+    kill -0 "$2" 2>/dev/null || return 1
+    curl -sf "http://127.0.0.1:$1/health" >/dev/null 2>&1 && return 0
+    sleep 0.25
+  done
+  return 1
+}
 
 start() {
+  # A port that already listens belongs to another process; the drill would talk
+  # to that stranger. Refuse before launching (a connect probe, not HTTP).
+  for p in "$port" "$hport"; do
+    if (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then
+      echo "error: 127.0.0.1:$p already has a listener - held by another process" >&2
+      return 1
+    fi
+  done
   python3 -I "$handler" "$hport" >"$DRILL_WORK/handler.log" 2>&1 &
   pids+=($!)
   "$server" --journal "$DRILL_WORK/journal" --listen "127.0.0.1:$port" --backup-root "$DRILL_WORK/backups" \
     --handler "step=http://127.0.0.1:$hport/step" >"$DRILL_WORK/server.log" 2>&1 &
-  pids+=($!)
-  healthy "$port"
+  server_pid=$!
+  pids+=($server_pid)
+  healthy "$port" "$server_pid" || return 1
+  if command -v lsof >/dev/null 2>&1; then
+    [ "$(lsof -nP -tiTCP:"$port" -sTCP:LISTEN | head -1 || true)" = "$server_pid" ] || {
+      echo "error: port $port is not held by our server $server_pid" >&2
+      return 1
+    }
+  fi
 }
 step "start a server on a fresh journal, with a backup root" start
 
@@ -104,7 +139,7 @@ replay() {
     --handler "step=http://127.0.0.1:$hport/step" >"$DRILL_WORK/restored.log" 2>&1 &
   restored_pid=$!
   pids+=($restored_pid)
-  healthy "$rport" && record_runs "$rport" "$DRILL_WORK/after" && cmp -s "$DRILL_WORK/before" "$DRILL_WORK/after" \
+  healthy "$rport" "$restored_pid" && record_runs "$rport" "$DRILL_WORK/after" && cmp -s "$DRILL_WORK/before" "$DRILL_WORK/after" \
     && [ "$(wc -l <"$DRILL_WORK/after" | tr -d ' ')" = "$jobs" ]
 }
 step "a second server replays it: every run has the same id, state and finish" replay

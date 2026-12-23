@@ -19,6 +19,7 @@ pub const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
 
 /// Liveness: the process answers.
 pub async fn livez() -> &'static str {
+    // ATTACK(livez-minimal)
     "ok"
 }
 
@@ -33,6 +34,7 @@ pub async fn readyz(State(state): State<AppState>) -> Response {
 }
 
 fn project_id(raw: &str) -> Result<ProjectId, ApiError> {
+    // ATTACK(project-id-parse)
     ProjectId::parse(raw).map_err(|e| ApiError::Invalid(e.to_string()))
 }
 
@@ -42,13 +44,14 @@ fn operation_id(raw: &str) -> Result<OperationId, ApiError> {
         .map_err(|_| ApiError::Invalid("operation id must be a UUID".to_owned()))
 }
 
-fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
+pub fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
     let Some(value) = headers.get("idempotency-key") else {
         return Ok(None);
     };
     let key = value
         .to_str()
         .ok()
+        // ATTACK(idempotency-key-shape)
         .filter(|k| {
             (1..=MAX_IDEMPOTENCY_KEY_LEN).contains(&k.len())
                 && k.bytes().all(|b| b.is_ascii_graphic())

@@ -67,19 +67,33 @@ jobs:
         run: |
           scripts/check-pins.sh
           printf 'services:\n  db:\n    image: postgres:18\n' > "$RUNNER_TEMP/unpinned-image.yaml"
-          ! scripts/check-pins.sh "$RUNNER_TEMP/unpinned-image.yaml"
+          status=0; scripts/check-pins.sh "$RUNNER_TEMP/unpinned-image.yaml" || status=$?
+          [ "$status" -eq 1 ]
           printf 'steps:\n  - uses: actions/checkout@v7\n' > "$RUNNER_TEMP/unpinned-action.yaml"
-          ! scripts/check-pins.sh "$RUNNER_TEMP/unpinned-action.yaml"
+          status=0; scripts/check-pins.sh "$RUNNER_TEMP/unpinned-action.yaml" || status=$?
+          [ "$status" -eq 1 ]
+      - name: Ports stay in the band 61400-61499, and the check can fail
+        run: |
+          scripts/check-ports.sh
+          # The offending value reaches the sample files through %s, so this workflow holds none.
+          printf 'ports:\n      - "%s:8000"\n' 58000 > "$RUNNER_TEMP/outofband-mapping.yaml"
+          status=0; scripts/check-ports.sh "$RUNNER_TEMP/outofband-mapping.yaml" || status=$?
+          [ "$status" -eq 1 ]
+          printf 'curl http://127.0.0.1:%s/health\n' 8080 > "$RUNNER_TEMP/outofband-literal.txt"
+          status=0; scripts/check-ports.sh "$RUNNER_TEMP/outofband-literal.txt" || status=$?
+          [ "$status" -eq 1 ]
       - name: Tests, including drill partial-provision over 10,000 in-process fault schedules
         run: cargo test --workspace --locked
       - name: Drill partial-provision, process level (the real worker killed with SIGKILL)
         run: cargo test -p platform-worker --features fault-injection --test kill_drill --locked
-      - name: Load probe (a short control-API run; the smoke and full runs are local, under perf/results/)
+      - name: Fuzz smoke (seed corpus replay + 512 generated cases per parser of outside input)
+        run: scripts/fuzz-smoke.sh --cases 512
+      - name: Load probe (a short control-API run on non-default band ports; the evidence runs are the load workflow's)
         env:
           BP_LOAD_ADMIN_URL: postgres://platform:platform-dev@127.0.0.1:61432/platform
         run: |
           scripts/install-k6.sh "$RUNNER_TEMP/bin"
-          PATH="$RUNNER_TEMP/bin:$PATH" TOTAL=2000 RATE=200 PROJECTS=100 scripts/load.sh
+          PATH="$RUNNER_TEMP/bin:$PATH" TOTAL=2000 RATE=200 PROJECTS=100 BP_SERVER_PORT=61470 BP_FAKE_PORT=61471 scripts/load.sh
 
   supply-chain:
     name: supply chain (cargo-deny)
@@ -153,6 +167,68 @@ jobs:
           eval "$(scripts/stack.sh env)"
           scripts/prove-limits.sh
 
+  # Every attack test must fail without its protection: each ATTACK(name) marker in the
+  # source maps to a mutation, the mutated tree runs the named test, and the proof only
+  # accepts a real test failure (not a compile error). Its own job so it reports on every
+  # push even when another suite is red.
+  attacks:
+    name: every attack test fails without its protection (platform)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        # Same image and digest as deploy/compose.yaml.
+        image: postgres:18.7-trixie@sha256:2ea8630df176ad090ec92136dee850397c5af8781e4bcf2e4162593691c61bbc
+        env:
+          POSTGRES_USER: platform
+          POSTGRES_PASSWORD: platform-dev
+          POSTGRES_DB: platform
+        ports:
+          - 61432:5432
+        options: >-
+          --health-cmd "pg_isready --host=127.0.0.1 --username=platform --dbname=platform"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    env:
+      BP_TEST_DATABASE_URL: postgres://platform:platform-dev@127.0.0.1:61432/platform
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: |
+          channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal --component clippy,rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Prove every attack test
+        run: scripts/prove-attacks.sh
+
+  template-attacks:
+    name: every attack test fails without its protection (starter template)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: template
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: |
+          channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal --component clippy,rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: template
+      - name: Database
+        run: scripts/stack.sh up
+      - name: Prove every attack test
+        run: |
+          eval "$(scripts/stack.sh env)"
+          scripts/prove-attacks.sh
+
   # Copy and own: the copy script renames the template for a product, and the copy builds,
   # passes clippy and its tests with no template name left (template/docs/COPYING.md).
   template-copy:
@@ -173,7 +249,7 @@ jobs:
       - name: Copy as "copytest" and verify
         run: |
           eval "$(template/scripts/stack.sh env)"
-          scripts/copy-template.sh "$RUNNER_TEMP/copytest" copytest --verify
+          scripts/copy-template.sh "$RUNNER_TEMP/copytest" copytest 61700-61799 --verify
 
   # The production path, end to end: the operator guide's install, check, upgrade and
   # rollback blocks run as written on an Ubuntu 24.04 VM with systemd

@@ -9,12 +9,18 @@ reviewed diff (below).
 From the Backend Platform repository:
 
 ```
-scripts/copy-template.sh ../my-product myproduct            # copy and rename
-STARTER_TEST_DATABASE_URL=... scripts/copy-template.sh ../x x --verify   # and prove the copy builds and passes
+scripts/copy-template.sh ../my-product myproduct 61800-61899   # copy, rename, reserve the port band
+STARTER_TEST_DATABASE_URL=... scripts/copy-template.sh ../x x 62000-62099 --verify   # and prove the copy builds and passes
 ```
 
 The script copies `template/` without its `target/`, renames everything that names the
-template, and writes `TEMPLATE_ORIGIN` with the commit it came from:
+template, writes `scripts/port-band` from the BAND argument and reserves that band in
+the platform repository's `port-bands` registry (an overlap — the platform's own
+61400-61499 included — is refused), writes `TEMPLATE_ORIGIN` with the commit it came
+from, and runs `cargo fmt --all` on the copy (the rename changes crate-name lengths,
+which is rustfmt-visible; `--verify` proves the result with `fmt --check`). The copy's
+own `scripts/check.sh` refuses the template's default band, so a hand-copied tree must
+also set `scripts/port-band` to a registered band of its own:
 
 | Template | Copy (`NAME` = `myproduct`) |
 |---|---|
@@ -29,11 +35,17 @@ template, and writes `TEMPLATE_ORIGIN` with the commit it came from:
 Then, by hand:
 
 1. `git init`, push, and turn on the copied CI (`.github/workflows/ci.yml`) and Dependabot.
-2. Pick the product's own ports (the template uses 61450 for the server, 61433 for the
-   development database), the API-token prefix (`tokens::API_TOKEN_PREFIX`, `st_`), and the
-   `From` address.
-3. Read `docs/OPERATIONS.md` and run every drill once on the product's own stores.
-4. Delete what the product does not use, with what is coupled to it (below). A product
+2. `scripts/port-band` was already written from the BAND argument and reserved in the
+   platform's `port-bands` registry — it is the one file every port check reads, and
+   `scripts/check-ports.sh` fails any literal port outside it. Pick the product's own
+   ports inside the band (the template uses 61450 for the server, 61433 for the
+   development database — shifted into the new band), the API-token prefix
+   (`tokens::API_TOKEN_PREFIX`, `st_`), and the `From` address.
+3. Any script the product adds under `scripts/` must pass `scripts/test-help.sh`'s idiom:
+   `--help` prints the header comment as its explanation, and an unknown argument exits
+   non-zero saying what was wrong and pointing at `--help`.
+4. Read `docs/OPERATIONS.md` and run every drill once on the product's own stores.
+5. Delete what the product does not use, with what is coupled to it (below). A product
    without accounts deletes `crates/*-accounts`, `migrations/0002_accounts.sql`, the
    kit's rows in the manifest and the kit's routes in `crates/*-server/src/lib.rs`.
 
@@ -53,6 +65,7 @@ Durable Runner.
 | Releases and the rehearsal | `scripts/{deploy,rollback,upgrade-rehearsal}.sh` | the migration and schema steps become the product's own compatibility check (a journal format version, say) |
 | Restore drills | `scripts/drills/` | one per store the product has |
 | CI and evidence kit | `scripts/check-*.sh`, `scripts/install-*.sh`, `.github/` | add the steps to the product's own gate |
+| Attack and fuzz kit | `tests/attacks`, `scripts/fuzz-smoke.sh` | attack the product's real routes as they grow; a fuzz crash is a red-first bug — fix it and keep the shrunk input in `tests/attacks/fuzz/corpus/` |
 
 ## What must stay in step
 
@@ -65,6 +78,7 @@ is a review item for every change to either side.
 | the PostgreSQL major | the manifest's digests (re-derive on the new major) | the same |
 | a variable in `config.rs` | `deploy/env.example` | `the_environment_template_lists_every_variable_and_no_other` |
 | a new bound (`// LIMIT(name)`) | a mutation row in `scripts/prove-limits.sh` and the test that proves it | `prove-limits.sh` refuses a marker without a mutation |
+| a new protection (`// ATTACK(name)`) | a mutation row in `scripts/prove-attacks.sh` (or a named exemption) and the test that proves it | `prove-attacks.sh` refuses a marker or attack test without coverage |
 | `STARTER_LISTEN`'s port | `deploy/Caddyfile`'s upstream | review |
 | `STARTER_DRAIN_TIMEOUT_MS` | `TimeoutStopSec=` in the unit (longer than the drain) | review |
 | `STARTER_MAX_CONNECTIONS` | `LimitNOFILE=` in the unit (higher, with headroom for the pool) | review |
@@ -86,7 +100,10 @@ A copy never updates itself. To take a later template change:
    history (`docs/DECISIONS.md` there) say why each change was made.
 4. Apply the taken changes as one commit in the copy, renamed as the copy is named
    (`scripts/copy-template.sh` into a scratch directory gives the renamed text to diff
-   against).
+   against), then run `cargo fmt --all` in the copy: a rename can reorder imports or
+   re-wrap a line (`use tokio` sorts after the template crates but before a product name
+   like `yieldagent_*`), and the gate's `fmt --check` fails on the raw diff even though
+   the renamed code is correct.
 5. Run the copy's gate and every affected drill; record misses.
 6. Update `template-commit` in `TEMPLATE_ORIGIN`.
 

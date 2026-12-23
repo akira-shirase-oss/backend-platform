@@ -1,0 +1,28 @@
+# <name> <low>-<high> — one contiguous port band per product on this machine,
+# every band above Linux's ephemeral range (which ends at 60999). A copy of the
+# starter template reserves its band here: scripts/copy-template.sh refuses a
+# band that overlaps an entry and appends the new product's reservation itself,
+# under a lock. Entries cover this machine's other projects too, so a copy can
+# never take a band another product already holds.
+#
+# A seeded line is claimed, not skipped: a copy whose NAME and BAND both match
+# an entry takes that reservation — that is what it is there for. The seed
+# names are the copy-NAMEs the products will use ([a-z0-9] up to 16 chars, since
+# the name becomes the crate prefix): reconciliation for accounting-
+# reconciliation, defiyieldagent for defi-yield-agent, predictionmarket for
+# prediction-market, rwaprivatecredit for rwa-private-credit, x402payments for
+# x402-agent-payments, contentrepurpose for content-repurposing, schedulingdep
+# for scheduling-deposits, meetingnotescrm for meeting-notes-crm.
+#
+# Lines are exactly "<name> <low>-<high>" in ASCII with one literal space —
+# a malformed line refuses the copy (scripts/check-port-bands.sh checks the
+# whole file: format, ordered and in-range bands, unique names, no overlaps).
+backend-platform 61400-61499
+reconciliation 62400-62499
+defiyieldagent 63000-63099
+predictionmarket 63100-63199
+rwaprivatecredit 63200-63299
+x402payments 63300-63399
+contentrepurpose 63400-63499
+schedulingdep 63500-63599
+meetingnotescrm 63600-63699

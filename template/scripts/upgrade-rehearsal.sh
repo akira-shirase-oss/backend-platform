@@ -14,8 +14,9 @@
 # be lost by that restore; the rehearsal writes none, and says so.
 #
 # Needs STARTER_TEST_DATABASE_URL (an administrator), the PostgreSQL tools
-# (STARTER_PG_CONTAINER or PATH), curl, jq, python3. Ports 61451 (server), 61459 (a fake
-# SMTP sink). Builds vN+1 into target/rehearsal; the scratch source and prefix are deleted.
+# (STARTER_PG_CONTAINER or PATH), curl, jq, python3. Ports: STARTER_REHEARSAL_PORT (default
+# 61451) for the server, that + 8 for the fake SMTP sink. Builds vN+1 into
+# target/rehearsal; the scratch source and prefix are deleted.
 set -euo pipefail
 case "${1:-}" in -h|--help) sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;; esac
 cd "$(dirname "$0")/.."
@@ -28,8 +29,26 @@ case "${1:-}" in
   *) echo "upgrade-rehearsal.sh: unknown argument $1 (see --help)" >&2; exit 2 ;;
 esac
 require_database tools
-port=61451
-sink_port=61459
+port="${STARTER_REHEARSAL_PORT:-61451}"
+# Validate before any arithmetic: $((port + 8)) on 'a[$(cmd)]' would run the command.
+case "$port" in ''|*[!0-9]*) echo "error: not a port number: $port" >&2; exit 2 ;; esac
+sink_port=$((port + 8))
+band="$(cat scripts/port-band)"
+[[ "$band" =~ ^[1-9][0-9]{1,4}-[1-9][0-9]{1,4}$ ]] || { echo "error: scripts/port-band must be <low>-<high>, got '$band'" >&2; exit 2; }
+band_low="${band%%-*}" band_high="${band##*-}"
+for p in "$port" "$sink_port"; do
+  # [ -lt ] returns status 2 on an out-of-range integer, which `||` reads as in-band;
+  # 10# also keeps a leading zero from being octal. Bash 3.2 wraps a huge number in
+  # arithmetic, so the range test, not the digit test, is what fails closed.
+  if ! { [[ $p =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$p >= 10#$band_low && 10#$p <= 10#$band_high )); }; then
+    echo "error: $p is outside this project's port band $band_low-$band_high (STARTER_REHEARSAL_PORT)" >&2
+    exit 2
+  fi
+done
+if [ "$port" = "$sink_port" ]; then
+  echo "error: the rehearsal port and the sink port must differ" >&2
+  exit 2
+fi
 base="http://127.0.0.1:$port"
 db="starter_rehearsal_$(date -u +%Y%m%d%H%M%S)_$$"
 drill_begin upgrade-rehearsal "$out"
@@ -85,16 +104,30 @@ sink() {
 step "start a fake SMTP sink" sink
 
 serve() { # log -> starts $prefix/current, waits for /readyz
+  # A port that already listens belongs to another process — or the previous
+  # release still stopping — and the rehearsal would talk to that stranger.
+  if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+    echo "error: 127.0.0.1:$port already has a listener - held by another process" >&2
+    return 1
+  fi
   STARTER_LISTEN="127.0.0.1:$port" STARTER_SMTP_RELAY="127.0.0.1:$sink_port" STARTER_PUBLIC_URL="$base" \
     STARTER_COOKIE_SECURE=false STARTER_LOG_FORMAT=json "$prefix/current/bin/starter-server" >"$DRILL_WORK/$1" 2>&1 &
   server_pid=$!
   pids+=($server_pid)
   for _ in $(seq 1 120); do
-    curl -fsS -o /dev/null "$base/readyz" 2>/dev/null && return 0
+    # The liveness check comes BEFORE /readyz: a dead child can mean the port
+    # was already another product's, whose readyz would keep answering.
     kill -0 "$server_pid" 2>/dev/null || return 1
+    curl -fsS -o /dev/null "$base/readyz" 2>/dev/null && break
     sleep 0.25
   done
-  return 1
+  curl -fsS -o /dev/null "$base/readyz" >/dev/null 2>&1 || return 1
+  if command -v lsof >/dev/null 2>&1; then
+    [ "$(lsof -nP -tiTCP:"$port" -sTCP:LISTEN | head -1 || true)" = "$server_pid" ] || {
+      echo "error: port $port is not held by our server $server_pid" >&2
+      return 1
+    }
+  fi
 }
 stop() { kill -TERM "$server_pid" && wait "$server_pid"; }
 api() { # method path [body] (cookie jar and JSON)

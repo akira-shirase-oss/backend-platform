@@ -53,6 +53,7 @@ pub async fn put_desired(
             .await?
         {
             tx.rollback().await?;
+            // ATTACK(idempotency-replay)
             return if same {
                 Ok(Admitted {
                     operation_id: OperationId(id),
@@ -60,6 +61,7 @@ pub async fn put_desired(
                     replayed: true,
                 })
             } else {
+                // ATTACK(idempotency-conflict)
                 Err(AdmitError::IdempotencyConflict)
             };
         }
@@ -195,6 +197,7 @@ pub async fn project_status(
     project: &ProjectId,
 ) -> Result<Option<ProjectStatus>, DbError> {
     let Some((desired_revision, desired)) = sqlx::query_as::<_, (i64, serde_json::Value)>(
+        // ATTACK(project-scope)
         "SELECT revision, spec FROM desired_states WHERE project = $1",
     )
     .bind(project.as_str())

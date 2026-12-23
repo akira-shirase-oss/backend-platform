@@ -209,6 +209,70 @@ impl Source for BTreeMap<&str, &str> {
     }
 }
 
+/// Exactly `scheme://host[:port]` (`scheme` is `http` or `https`), or None —
+/// and only what a browser's `Origin` can carry: lowercase ASCII host without
+/// empty labels, no userinfo, path, query or fragment, and no explicit default
+/// port (a browser serialises `https://x:443` as `https://x`, so accepting the
+/// form would make the CSRF comparison miss every legitimate POST).
+fn origin_host_port(url: &str) -> Option<(String, Option<u16>)> {
+    // A browser serializes an Origin exactly once; any form it would rewrite —
+    // an uppercase or %-encoded host, a padded or explicit default port, a
+    // bracketed non-IPv6 literal — is refused rather than normalised, since the
+    // CSRF guard compares the header byte-for-byte with this configured URL.
+    if url::Url::parse(url)
+        .ok()
+        .is_none_or(|u| u.origin().ascii_serialization() != url)
+    {
+        return None;
+    }
+    let (scheme, rest) = url
+        .strip_prefix("https://")
+        .map(|r| ("https", r))
+        .or_else(|| url.strip_prefix("http://").map(|r| ("http", r)))?;
+    if rest.is_empty()
+        || !rest.is_ascii()
+        || rest
+            .bytes()
+            .any(|b| matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\') || !(0x21..=0x7e).contains(&b))
+    {
+        return None;
+    }
+    let (host, port) = match rest.strip_prefix('[') {
+        Some(inner) => {
+            let (v6, tail) = inner.split_once(']')?;
+            match tail {
+                "" => (v6, None),
+                _ => (v6, Some(tail.strip_prefix(':')?)),
+            }
+        }
+        None => match rest.rsplit_once(':') {
+            Some((h, p)) if !h.contains(':') => (h, Some(p)),
+            Some(_) => return None,
+            None => (rest, None),
+        },
+    };
+    // A leading/trailing/empty label, an uppercase byte or an empty host is
+    // DNS-legal but never an Origin — fail closed rather than normalise.
+    if host.is_empty()
+        || host.split('.').any(str::is_empty)
+        || host.bytes().any(|b| b.is_ascii_uppercase())
+    {
+        return None;
+    }
+    match port {
+        None => Some((host.to_owned(), None)),
+        Some(p) => {
+            if !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            match (scheme, p.parse::<u16>().ok()?) {
+                ("https", 443) | ("http", 80) => None,
+                (_, port) => Some((host.to_owned(), Some(port))),
+            }
+        }
+    }
+}
+
 fn default_of(name: &str) -> &'static str {
     VARIABLES
         .iter()
@@ -228,6 +292,7 @@ impl Problems {
     ) -> T {
         let raw = source
             .var(name)
+            // ATTACK(config-parse)
             .unwrap_or_else(|| default_of(name).to_owned());
         match raw.parse::<T>() {
             Ok(v) if range.contains(&v) => v,
@@ -384,13 +449,31 @@ impl Config {
         let public_url = source
             .var("STARTER_PUBLIC_URL")
             .unwrap_or_else(|| default_of("STARTER_PUBLIC_URL").to_owned());
-        if !(public_url.starts_with("https://") || public_url.starts_with("http://"))
-            || public_url.ends_with('/')
-            || public_url.chars().any(char::is_whitespace)
-        {
-            p.0.push(
-                "STARTER_PUBLIC_URL must be an http(s) origin without a trailing slash".to_owned(),
-            );
+        match origin_host_port(&public_url) {
+            // Exactly scheme://host[:port]: userinfo, a path, a query or a
+            // fragment either sneak a fake host past the loopback check
+            // (http://evil?@127.0.0.1) or make routes.rs' Origin comparison
+            // refuse every legitimate cookie POST.
+            None => p.0.push(
+                "STARTER_PUBLIC_URL must be exactly an origin: http(s)://host[:port]".to_owned(),
+            ),
+            Some((host, _)) if public_url.starts_with("http://") => {
+                // Plain http is development-only: a non-loopback origin leaks
+                // links, cookies and tokens — refuse it unless the host is loopback.
+                let loopback = host == "localhost"
+                    || host == "::1"
+                    || host
+                        .parse::<std::net::Ipv4Addr>()
+                        .is_ok_and(|ip| ip.is_loopback());
+                // ATTACK(public-url-loopback)
+                if !loopback {
+                    p.0.push(
+                        "STARTER_PUBLIC_URL must be https unless it points at a loopback host"
+                            .to_owned(),
+                    );
+                }
+            }
+            Some(_) => {}
         }
         let mail_from = source
             .var("STARTER_MAIL_FROM")
@@ -422,9 +505,14 @@ impl Config {
             }
             match raw.parse::<IpAddr>() {
                 Ok(ip) => trusted_proxies.push(ip),
-                Err(_) => p.0.push(
-                    "STARTER_TRUSTED_PROXIES must be comma-separated IP addresses".to_owned(),
-                ),
+                Err(_) => {
+                    // The braces keep rustfmt's chosen shape identical for every copied
+                    // NAME length (scripts/test-copy-names.sh); a bare expression arm can
+                    // be re-wrapped into a block for short names, needing this `;`.
+                    p.0.push(
+                        "STARTER_TRUSTED_PROXIES must be comma-separated IP addresses".to_owned(),
+                    );
+                }
             }
         }
         let accounts = Settings {
@@ -519,6 +607,46 @@ mod tests {
             );
         }
         assert!(problems.iter().all(|p| !p.contains("pw@")));
+    }
+
+    #[test]
+    fn a_plain_http_public_url_is_only_allowed_on_loopback() {
+        for (url, ok) in [
+            ("http://127.0.0.1:61450", true),
+            ("http://localhost:8080", true),
+            ("http://[::1]:8080", true),
+            ("https://app.example.com", true),
+            ("http://app.example.com", false),
+            ("http://203.0.113.10", false),
+            ("http://user@203.0.113.10", false),
+            ("https://user@app.example.com", false),
+            // Origin forms a browser never emits are refused, not normalised.
+            ("https://APP.EXAMPLE.COM", false),
+            ("https://app.example.com.", false),
+            ("https://app.example.com:443", false),
+            ("http://127.0.0.1:80", false),
+            ("http://localhost:+8080", false),
+            ("http://127.0.0.1\u{1}:8080", false),
+            // A browser rewrites each of these, so the round-trip fails them.
+            ("http://[localhost]:61450", false),
+            ("https://app.example.com:08443", false),
+            ("https://%61pp.example.com", false),
+            ("https://app.example.com:8443", true),
+        ] {
+            let source = BTreeMap::from([
+                (
+                    "STARTER_DATABASE_URL",
+                    "postgres://u:pw@127.0.0.1:61432/app",
+                ),
+                ("STARTER_PUBLIC_URL", url),
+            ]);
+            assert_eq!(
+                Config::load(&source).is_ok(),
+                ok,
+                "{url} must be {}",
+                if ok { "accepted" } else { "refused" }
+            );
+        }
     }
 
     #[test]

@@ -15,6 +15,15 @@ cd "$(dirname "$0")/.."
 
 compose=(docker compose -f deploy/compose.yaml)
 port="${BP_PG_PORT:-61432}"
+# The stack binds a port inside this repository's band (deploy/compose.yaml), like every
+# process here, so a second checkout or another project on the shared machine cannot collide.
+case "$port" in ''|*[!0-9]*) echo "error: BP_PG_PORT is not a port number: $port" >&2; exit 2 ;; esac
+# [ -lt ] returns status 2 on an out-of-range integer, which `||` reads as in-band;
+# 10# keeps a leading zero decimal and a wrapped huge number still fails the range test.
+if ! { [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$port >= 61400 && 10#$port <= 61499 )); }; then
+  echo "error: BP_PG_PORT $port is outside this project's port band 61400-61499" >&2
+  exit 2
+fi
 admin="postgres://platform:platform-dev@127.0.0.1:${port}/platform"
 owner="postgres://platform_owner:platform-owner-dev@127.0.0.1:${port}/bp_dev"
 runtime="postgres://platform_app:platform-app-dev@127.0.0.1:${port}/bp_dev"
@@ -35,9 +44,10 @@ case "${1:-}" in
     "${compose[@]}" down --volumes
     ;;
   env)
-    echo "export BP_TEST_DATABASE_URL=$admin"
-    echo "export BP_MIGRATION_DATABASE_URL=$owner"
-    echo "export BP_DATABASE_URL=$runtime"
+    # eval'd by callers: %q so no value can run shell.
+    printf 'export BP_TEST_DATABASE_URL=%q\n' "$admin"
+    printf 'export BP_MIGRATION_DATABASE_URL=%q\n' "$owner"
+    printf 'export BP_DATABASE_URL=%q\n' "$runtime"
     ;;
   *)
     echo "usage: scripts/stack.sh up|down|reset|env" >&2

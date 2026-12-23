@@ -13,6 +13,12 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo clippy -p platform-worker --features fault-injection --all-targets --locked -- -D warnings
 
+# cargo tree reads dependency manifests: fetch the locked set for the real build targets
+# (the architecture check no longer asks for `all`, so wasm-only deps are never needed).
+cargo fetch --locked --quiet \
+  --target aarch64-apple-darwin \
+  --target x86_64-unknown-linux-gnu \
+  --target x86_64-pc-windows-msvc
 scripts/check-architecture.sh
 # Each rule must be able to fail.
 expect_failure() {
@@ -37,14 +43,49 @@ scripts/check-pins.sh
 unpinned="$(mktemp)"
 for sample in 'services:\n  db:\n    image: postgres:18\n' 'steps:\n  - uses: actions/checkout@v7\n'; do
   printf '%b' "$sample" >"$unpinned"
-  if scripts/check-pins.sh "$unpinned" >/dev/null 2>&1; then
-    echo "error: the pin check did not catch: $sample" >&2
+  status=0
+  scripts/check-pins.sh "$unpinned" >/dev/null 2>&1 || status=$?
+  if [ "$status" -ne 1 ]; then
+    echo "error: the pin check did not catch: $sample (exit $status)" >&2
     rm -f "$unpinned"
     exit 1
   fi
 done
 rm -f "$unpinned"
 echo "pin check proven able to fail"
+
+scripts/check-ports.sh
+scripts/check-port-bands.sh
+# The port check must be able to fail too: a mapped host port and a loopback literal,
+# each alone outside the band (as CI proves for pins).
+# The out-of-band values reach the sample file through printf %s, so this script itself
+# holds no offending literal for the check to flag.
+outofband="$(mktemp)"
+for spec in 'ports:\n      - "%s:8000"\n|58000' 'curl http://127.0.0.1:%s/health\n|8080'; do
+  printf "${spec%|*}" "${spec#*|}" >"$outofband"
+  status=0
+  scripts/check-ports.sh "$outofband" >/dev/null 2>&1 || status=$?
+  if [ "$status" -ne 1 ]; then
+    echo "error: the port check did not catch: $spec (exit $status)" >&2
+    rm -f "$outofband"
+    exit 1
+  fi
+done
+rm -f "$outofband"
+echo "port check proven able to fail"
+
+scripts/check-workflows.sh
+dup="$(mktemp)"
+printf 'jobs:\n  build:\n    steps: []\n  build:\n    steps: []\n' >"$dup"
+status=0
+scripts/check-workflows.sh "$dup" >/dev/null 2>&1 || status=$?
+if [ "$status" -ne 1 ]; then
+  echo "error: the workflow check passed a duplicate key (exit $status)" >&2
+  rm -f "$dup"
+  exit 1
+fi
+rm -f "$dup"
+echo "workflow check proven able to fail"
 
 if [ -z "${BP_TEST_DATABASE_URL:-}" ]; then
   scripts/stack.sh up >/dev/null
@@ -54,13 +95,16 @@ export BP_TEST_DATABASE_URL
 cargo test --workspace --locked
 # Drill partial-provision, process level: the real worker binary killed with SIGKILL.
 cargo test -p platform-worker --features fault-injection --test kill_drill --locked
+# Every parser of outside input: seed corpus replay + a bounded proptest smoke.
+scripts/fuzz-smoke.sh --cases "${PROPTEST_CASES:-512}"
 
-# The control-API load scenario, as a short probe (never committed as evidence).
+# The control-API load scenario, as a short probe (never committed as evidence), run on
+# non-default band ports so it also proves BP_SERVER_PORT/BP_FAKE_PORT parameterise a run.
 # BP_SKIP_LOAD_PROBE=1 skips it while another load run owns the machine; CI never sets it.
 if [ "${BP_SKIP_LOAD_PROBE:-0}" = 1 ]; then
   echo "note: BP_SKIP_LOAD_PROBE=1; load probe skipped locally (CI runs it)"
 elif command -v k6 >/dev/null 2>&1; then
-  TOTAL=2000 RATE=200 PROJECTS=100 scripts/load.sh >/dev/null
+  TOTAL=2000 RATE=200 PROJECTS=100 BP_SERVER_PORT=61470 BP_FAKE_PORT=61471 scripts/load.sh >/dev/null
   echo "load probe ok"
 else
   echo "note: k6 not installed (scripts/install-k6.sh); load probe skipped locally (CI runs it)"
@@ -84,4 +128,7 @@ shopt -u nullglob
 STARTER_TEST_DATABASE_URL="$BP_TEST_DATABASE_URL" \
   STARTER_PG_CONTAINER="$(docker compose -f deploy/compose.yaml ps -q postgres 2>/dev/null || true)" \
   template/scripts/check.sh
+# A template copy must be fmt- and clippy-clean at every legal NAME length — the rename
+# changes line widths, so a template edit stable only at "starter" length fails here.
+scripts/test-copy-names.sh
 echo "check ok"

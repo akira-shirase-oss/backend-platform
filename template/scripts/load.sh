@@ -8,7 +8,8 @@
 #   scripts/load.sh --setup-only      build, set up, seed and check, offer no load
 #
 # It makes a fresh database (bootstrap, migrate), starts a fake SMTP sink and the server on
-# 127.0.0.1 (61452, sink 61458), seeds one account, workspace and API token through the API,
+# 127.0.0.1 (STARTER_LOAD_PORT, default 61452, and that + 6 for the sink), seeds one
+# account, workspace and API token through the API,
 # offers load with k6 at RATE requests/s (default 1000), and writes the result: the machine
 # (CPU, cores, memory, OS: never the host's name), the commit and whether the tree was
 # dirty, the load average before and after (above 6 it is a busy-machine observation), the
@@ -31,8 +32,26 @@ mode="${MODE:-smoke}"
 rate="${RATE:-1000}"
 case "$mode" in smoke|full) ;; *) echo "MODE must be smoke or full" >&2; exit 2 ;; esac
 require_database tools
-port=61452
-sink_port=61458
+port="${STARTER_LOAD_PORT:-61452}"
+# Validate before any arithmetic: $((port + 6)) on 'a[$(cmd)]' would run the command.
+case "$port" in ''|*[!0-9]*) echo "error: not a port number: $port" >&2; exit 2 ;; esac
+sink_port=$((port + 6))
+band="$(cat scripts/port-band)"
+[[ "$band" =~ ^[1-9][0-9]{1,4}-[1-9][0-9]{1,4}$ ]] || { echo "error: scripts/port-band must be <low>-<high>, got '$band'" >&2; exit 2; }
+band_low="${band%%-*}" band_high="${band##*-}"
+for p in "$port" "$sink_port"; do
+  # [ -lt ] returns status 2 on an out-of-range integer, which `||` reads as in-band;
+  # 10# also keeps a leading zero from being octal. Bash 3.2 wraps a huge number in
+  # arithmetic, so the range test, not the digit test, is what fails closed.
+  if ! { [[ $p =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$p >= 10#$band_low && 10#$p <= 10#$band_high )); }; then
+    echo "error: $p is outside this project's port band $band_low-$band_high (STARTER_LOAD_PORT)" >&2
+    exit 2
+  fi
+done
+if [ "$port" = "$sink_port" ]; then
+  echo "error: the load port and the sink port must differ" >&2
+  exit 2
+fi
 base="http://127.0.0.1:$port"
 db="starter_load_$(date -u +%Y%m%d%H%M%S)_$$"
 work="$(mktemp -d "${TMPDIR:-/tmp}/starter-load.XXXXXX")"
@@ -49,6 +68,14 @@ cargo build --quiet --release --locked -p starter-accounts --example smtp-sink -
 STARTERCTL=target/release/starterctl
 ctl "$db" bootstrap >/dev/null
 ctl "$db" migrate >/dev/null
+# A port that already listens belongs to another product — k6 would load-test
+# that stranger. Refuse before launching anything (a connect probe, not HTTP).
+for p in "$port" "$sink_port"; do
+  if (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then
+    echo "error: 127.0.0.1:$p already has a listener - held by another process" >&2
+    exit 1
+  fi
+done
 target/release/examples/smtp-sink "127.0.0.1:$sink_port" "$work/mail.log" >"$work/sink.log" 2>&1 &
 pids+=($!)
 STARTER_DATABASE_URL="$(role_url starter_app "$APP_PW" "$db")" STARTER_LISTEN="127.0.0.1:$port" \
@@ -56,8 +83,26 @@ STARTER_DATABASE_URL="$(role_url starter_app "$APP_PW" "$db")" STARTER_LISTEN="1
   STARTER_LOG=warn STARTER_MAX_IN_FLIGHT="${MAX_IN_FLIGHT:-256}" target/release/starter-server >"$work/server.log" 2>&1 &
 server=$!
 pids+=($server)
-for _ in $(seq 1 120); do curl -fsS -o /dev/null "$base/readyz" 2>/dev/null && break; sleep 0.25; done
+for _ in $(seq 1 120); do
+  # The liveness check comes BEFORE readyz: a dead child can mean the port was
+  # already another product's, whose /readyz would keep answering — and k6
+  # would load-test that stranger.
+  kill -0 "$server" 2>/dev/null || {
+    echo "error: the server died before becoming ready; its log follows" >&2
+    tail -20 "$work/server.log" >&2
+    exit 1
+  }
+  curl -fsS -o /dev/null "$base/readyz" 2>/dev/null && break
+  sleep 0.25
+done
 curl -fsS -o /dev/null "$base/readyz"
+if command -v lsof >/dev/null 2>&1; then
+  listener="$(lsof -nP -tiTCP:"$port" -sTCP:LISTEN | head -1 || true)"
+  [ "$listener" = "$server" ] || {
+    echo "error: port $port is held by pid ${listener:-?}, not our server $server" >&2
+    exit 1
+  }
+fi
 
 api() { curl -sS --max-time 10 -X "$1" -b "$work/cookies" -c "$work/cookies" -H 'content-type: application/json' ${3:+--data "$3"} "$base$2"; }
 invite="$(ctl "$db" invite 1 1)"

@@ -5,8 +5,9 @@
 #   MODE=smoke scripts/load.sh    100,000 requests (the B0 baseline)
 #   MODE=full  scripts/load.sh    1,000,000 requests — only on a quiet machine
 #
-# It starts, on 127.0.0.1, the fake provider (61410) with a seeded 0.1% fault schedule,
-# the worker (no listener) and the server (61400), on a fresh control database in the
+# It starts, on 127.0.0.1, the fake provider (BP_FAKE_PORT, default 61410) with a seeded
+# 0.1% fault schedule, the worker (no listener) and the server (BP_SERVER_PORT, default
+# 61400), on a fresh control database in the
 # local stack; offers load with k6 at RATE requests/s (default 2000); then waits for the
 # worker to drain every operation and reads the provider side: duplicates must be zero and
 # the provider must hold exactly PROJECTS × 5 resources. Every result records the machine,
@@ -24,9 +25,24 @@ cd "$(dirname "$0")/.."
 mode="${MODE:-smoke}"
 rate="${RATE:-2000}"
 projects="${PROJECTS:-2000}"
-server_port=61400
-fake_port=61410
+server_port="${BP_SERVER_PORT:-61400}"
+fake_port="${BP_FAKE_PORT:-61410}"
 case "$mode" in smoke|full) ;; *) echo "MODE must be smoke or full" >&2; exit 2 ;; esac
+# A run binds ports only inside this repository's band (deploy/compose.yaml), so a second
+# checkout or another project on the shared machine never collides with it.
+for port in "$server_port" "$fake_port"; do
+  case "$port" in ''|*[!0-9]*) echo "error: not a port number: $port" >&2; exit 2 ;; esac
+  # [ -lt ] returns status 2 on an out-of-range integer, which `||` reads as in-band;
+  # 10# keeps a leading zero decimal and a wrapped huge number still fails the range test.
+  if ! { [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$port >= 61400 && 10#$port <= 61499 )); }; then
+    echo "error: $port is outside this project's port band 61400-61499 (BP_SERVER_PORT, BP_FAKE_PORT)" >&2
+    exit 2
+  fi
+done
+if [ "$server_port" = "$fake_port" ]; then
+  echo "error: BP_SERVER_PORT and BP_FAKE_PORT must differ" >&2
+  exit 2
+fi
 
 cargo build --release --locked -p platform-server -p platform-worker -p platform-fake-provider -p platform-db >/dev/null
 stamp="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -36,7 +52,7 @@ stamp="$(date -u +%Y%m%dT%H%M%SZ)"
 if [ -z "${BP_LOAD_ADMIN_URL:-}" ]; then
   scripts/stack.sh up >/dev/null
 fi
-admin_url="${BP_LOAD_ADMIN_URL:-postgres://platform:platform-dev@127.0.0.1:61432/platform}"
+admin_url="${BP_LOAD_ADMIN_URL:-postgres://platform:platform-dev@127.0.0.1:${BP_PG_PORT:-61432}/platform}"
 db="bp_load_$(date -u +%Y%m%d%H%M%S)"
 # Roles are cluster-wide: use the stack's public development passwords, never per-run ones.
 owner_pw=platform-owner-dev
@@ -51,6 +67,14 @@ summary="$(mktemp)"
 token="load-$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')"
 
 load_before="$(uptime | sed 's/.*load averages*: *//')"
+# A port that already listens belongs to another process — k6 would load-test
+# that stranger. Refuse before launching anything (a connect probe: HTTP or not).
+for p in "$fake_port" "$server_port"; do
+  if (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then
+    echo "error: 127.0.0.1:$p already has a listener - held by another process" >&2
+    exit 1
+  fi
+done
 BP_FAKE_LISTEN="127.0.0.1:${fake_port}" BP_FAKE_RANDOM_PER_MILLION=1000 BP_FAKE_RANDOM_SEED=20261116 BP_FAKE_HANG_MS=3000 \
   ./target/release/fake-provider >"target/perf/fake-${stamp}.log" 2>&1 &
 fake=$!
@@ -63,10 +87,24 @@ cleanup() {
 }
 trap cleanup EXIT
 for _ in $(seq 1 100); do
+  # The liveness check comes first: a dead child can mean the port was already
+  # another product's, whose /readyz would keep answering.
+  kill -0 "$server" 2>/dev/null || {
+    echo "error: the server died before becoming ready; its log follows" >&2
+    tail -20 "target/perf/server-${stamp}.log" >&2
+    exit 1
+  }
   curl -fsS "http://127.0.0.1:${server_port}/readyz" >/dev/null 2>&1 && break
   sleep 0.1
 done
 curl -fsS "http://127.0.0.1:${server_port}/readyz" >/dev/null
+if command -v lsof >/dev/null 2>&1; then
+  listener="$(lsof -nP -tiTCP:"$server_port" -sTCP:LISTEN | head -1 || true)"
+  [ "$listener" = "$server" ] || {
+    echo "error: port $server_port is held by pid ${listener:-?}, not our server $server" >&2
+    exit 1
+  }
+fi
 BP_DATABASE_URL="$db_url" BP_PROVIDER_URL="http://127.0.0.1:${fake_port}" BP_WORKER_CONCURRENCY=32 \
   BP_CALL_TIMEOUT_MS=1000 BP_LEASE_MS=20000 BP_LOG=warn \
   ./target/release/platform-worker >"target/perf/worker-${stamp}.log" 2>&1 &
