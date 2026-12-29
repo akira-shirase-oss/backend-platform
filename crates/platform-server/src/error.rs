@@ -5,6 +5,7 @@
 use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use platform_db::baas::BaasError;
 use platform_db::{AdmitError, DbError, RetryError};
 use serde_json::json;
 
@@ -13,10 +14,14 @@ use serde_json::json;
 pub enum ApiError {
     #[error("missing or invalid credentials")]
     Unauthorized,
+    #[error("{0}")]
+    Forbidden(String),
     #[error("not found")]
     NotFound,
     #[error("{0}")]
     Invalid(String),
+    #[error("{0}")]
+    Unprocessable(String),
     #[error("the request body is too large")]
     PayloadTooLarge,
     #[error("{0}")]
@@ -37,9 +42,11 @@ impl ApiError {
     fn status_and_code(&self) -> (StatusCode, &'static str) {
         match self {
             Self::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
+            Self::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden"),
             Self::NotFound => (StatusCode::NOT_FOUND, "not_found"),
             // ATTACK(invalid-is-400)
             Self::Invalid(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
+            Self::Unprocessable(_) => (StatusCode::UNPROCESSABLE_ENTITY, "validation_error"),
             Self::PayloadTooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
             Self::TooManyOperations(_) => (StatusCode::TOO_MANY_REQUESTS, "too_many_operations"),
             Self::IdempotencyConflict => (StatusCode::CONFLICT, "idempotency_conflict"),
@@ -105,6 +112,22 @@ impl From<AdmitError> for ApiError {
             AdmitError::TooManyOperations { .. } => Self::TooManyOperations(error.to_string()),
             AdmitError::IdempotencyConflict => Self::IdempotencyConflict,
             AdmitError::Db(db) => db.into(),
+        }
+    }
+}
+
+impl From<BaasError> for ApiError {
+    fn from(error: BaasError) -> Self {
+        match error {
+            BaasError::NotFound(_) => Self::NotFound,
+            BaasError::Validation(msg) => Self::Unprocessable(msg),
+            BaasError::Conflict(msg) => Self::Conflict {
+                code: "conflict",
+                message: msg,
+            },
+            BaasError::Forbidden(msg) => Self::Forbidden(msg),
+            BaasError::Unauthorized(_) => Self::Unauthorized,
+            BaasError::Db(db) => db.into(),
         }
     }
 }

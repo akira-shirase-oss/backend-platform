@@ -58,6 +58,18 @@ platform provisions belongs to one project at a time.
 | drill `partial-provision` | 10,000 randomized fault schedules in process, plus the real worker killed with SIGKILL at every step | `partial_provision.rs`, `kill_drill.rs`: 0 duplicates, 0 orphans |
 | `perf/scenarios/control-api.js` | 80% reads / 20% desired-state writes at a constant arrival rate, the worker reconciling under 0.1% provider faults | `perf/results/` (busy-machine smokes, kept); the full run is owed |
 
+## What exists (BaaS Data Plane, Studio & SDK)
+
+| Piece | What it is | Proven by |
+|---|---|---|
+| Per-project API keys & settings (`platform-db`, `platform-server`) | `anon` (publishable, RLS-enforced) and `service_role` keys hashed with SHA-256; per-project JWT signing keys and signup settings | `crates/platform-server/tests/baas.rs` |
+| Typed Tables, Auto-REST CRUD + RLS & SQL Editor | Typed columns (`text`, `number`, `boolean`, `json`, `timestamp`), unique checks, per-action RLS (`public`/`authenticated`/`owner`/`service_role`), and read-only PostgreSQL `SELECT` execution over per-project CTE views | `crates/platform-server/tests/baas.rs` |
+| Per-project End-User Auth | PBKDF2-HMAC-SHA256 passwords, HS256 JWTs, rotating refresh sessions, logout revocation, admin ban/verify/session revocation | `crates/platform-db/src/crypto.rs`, `crates/platform-server/tests/baas.rs` |
+| Object Storage | Local disk buckets with public/private access, max-file-size enforcement, SHA-256 checksums, and HMAC expiring signed URLs | `crates/platform-server/tests/baas.rs` |
+| Realtime SSE, Outbound Webhooks & Request Logs | Live per-project SSE stream (`/api/v1/{project}/realtime`), HMAC-signed outbound webhooks delivered by `platform-worker`, and append-only `baas_request_logs` | `crates/platform-server/tests/baas.rs`, `crates/platform-db/tests/privileges.rs` |
+| Studio Dashboard (`apps/console`) | Static SvelteKit SPA served same-origin at `/console/`: Projects, Overview & Keys, Table Editor, SQL Editor, Auth Users, Storage, Realtime & Webhooks, API Explorer & Logs, Infrastructure | `apps/console` (`svelte-check`, Vitest, Chromium E2E) |
+| TypeScript Client SDK (`packages/sdk`) | Zero-dependency `createClient(baseUrl, project, apiKey)` for `.auth`, `.from(table)`, `.storage.from(bucket)`, and `.realtime.subscribe(...)` | `packages/sdk` (`tsc --noEmit`, Vitest) |
+
 ## What exists (B1-T, the starter template)
 
 `template/` is a copyable Rust workspace that a product copies once and owns

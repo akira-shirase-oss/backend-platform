@@ -3,3 +3,5 @@
 /apps/console/node_modules
 /apps/console/.svelte-kit
 /apps/console/build
+/packages/sdk/node_modules
+/packages/sdk/dist

@@ -9,6 +9,7 @@
 pub mod config;
 pub mod log;
 pub mod reconcile;
+pub mod webhooks;
 pub mod worker;
 
 pub use log::{LogError, OperationLog, PgLog};

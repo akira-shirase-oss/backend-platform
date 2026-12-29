@@ -190,3 +190,26 @@ async fn audit_events_is_strictly_append_only() {
     admin.close().await;
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn baas_request_logs_is_strictly_append_only() {
+    let db = TestDb::new().await;
+    seed(&db).await;
+    platform_db::baas::webhooks::record_request_log(
+        &db.pool, "shop", "GET", "/tables", 200, 4, "anon", None,
+    )
+    .await
+    .unwrap();
+
+    for stmt in [
+        "UPDATE baas_request_logs SET status = 500",
+        "DELETE FROM baas_request_logs",
+        "TRUNCATE baas_request_logs",
+    ] {
+        assert!(
+            sqlx::query(stmt).execute(&db.pool).await.is_err(),
+            "runtime role must not mutate baas_request_logs: {stmt}"
+        );
+    }
+    db.cleanup().await;
+}

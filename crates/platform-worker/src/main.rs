@@ -53,6 +53,10 @@ async fn main() -> anyhow::Result<()> {
     let log = Arc::new(PgLog::with_deadline(pool.clone(), config.db_call_timeout));
     let provider = Arc::new(provider);
     let running = tokio::spawn(start(log, provider, worker, cancel.clone()));
+    let webhook_task = tokio::spawn(platform_worker::webhooks::run_webhook_loop(
+        pool.clone(),
+        cancel.clone(),
+    ));
 
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .context("installing the SIGTERM handler")?;
@@ -62,9 +66,12 @@ async fn main() -> anyhow::Result<()> {
     }
     tracing::info!("shutdown signal; finishing rounds in progress");
     cancel.cancel();
-    if tokio::time::timeout(config.shutdown_grace, running)
-        .await
-        .is_err()
+    if tokio::time::timeout(config.shutdown_grace, async {
+        let _ = running.await;
+        let _ = webhook_task.await;
+    })
+    .await
+    .is_err()
     {
         tracing::warn!(
             "shutdown deadline exceeded; leases will expire and the operations resume elsewhere"

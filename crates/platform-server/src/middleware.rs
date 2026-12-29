@@ -170,6 +170,8 @@ pub fn apply(router: Router, config: &Config) -> Router {
         .layer(SetSensitiveRequestHeadersLayer::new([
             header::AUTHORIZATION,
             HeaderName::from_static("idempotency-key"),
+            HeaderName::from_static("x-api-key"),
+            HeaderName::from_static("apikey"),
         ]))
         // 1. Drop unsafe client ids before anything logs them.
         .layer(axum_mw::map_request(sanitize_request_id))
@@ -205,6 +207,42 @@ pub fn apply(router: Router, config: &Config) -> Router {
         // ATTACK(body-limit)
         .layer(DefaultBodyLimit::max(config.max_body_bytes));
     router.layer(stack)
+}
+
+/// Outer middleware stack for large-upload and SSE streaming routes (keeps redaction,
+/// request-id, tracing, error envelope, and panic catching without applying the tiny
+/// 16 KiB JSON body cap or 2 s unary deadline).
+pub fn apply_outer_stream(router: Router, max_body_bytes: Option<usize>) -> Router {
+    let stack = ServiceBuilder::new()
+        .layer(SetSensitiveRequestHeadersLayer::new([
+            header::AUTHORIZATION,
+            HeaderName::from_static("idempotency-key"),
+            HeaderName::from_static("x-api-key"),
+            HeaderName::from_static("apikey"),
+        ]))
+        .layer(axum_mw::map_request(sanitize_request_id))
+        .layer(SetRequestIdLayer::x_request_id(MakeRequestUuidV7))
+        .layer(PropagateRequestIdLayer::x_request_id())
+        .layer(
+            TraceLayer::new_for_http()
+                .make_span_with(make_span)
+                .on_response(
+                    DefaultOnResponse::new()
+                        .level(Level::DEBUG)
+                        .latency_unit(LatencyUnit::Micros),
+                )
+                .on_failure(DefaultOnFailure::new().level(Level::DEBUG)),
+        )
+        .layer(axum_mw::from_fn(error_envelope))
+        .layer(CatchPanicLayer::custom(panic_response));
+    let wrapped = router.layer(stack);
+    if let Some(limit) = max_body_bytes {
+        wrapped
+            .layer(RequestBodyLimitLayer::new(limit))
+            .layer(DefaultBodyLimit::max(limit))
+    } else {
+        wrapped
+    }
 }
 
 #[cfg(test)]

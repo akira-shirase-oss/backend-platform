@@ -24,6 +24,7 @@ platform-fake-provider = { path = "fixtures/fake-provider" }
 # no TLS stack (everything in B0 talks over loopback).
 anyhow = "1.0.104"
 axum = "0.8.9"
+http-body = "1.1.0"
 http-body-util = "0.1.5"
 proptest = "1.12.0"
 reqwest = { version = "0.13.5", default-features = false, features = ["json"] }

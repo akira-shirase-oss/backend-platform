@@ -117,6 +117,16 @@ pub async fn put_desired(
     {
         tracing::warn!(cause = platform_db::chain(&err), "audit write failed");
     }
+    let desired_buckets: Vec<String> = desired
+        .buckets
+        .iter()
+        .map(|b| b.as_str().to_owned())
+        .collect();
+    if let Err(err) =
+        platform_db::baas::ensure_project_baas(&state.db, project.as_str(), &desired_buckets).await
+    {
+        tracing::warn!(error = %err, "baas project bootstrap failed");
+    }
     let location = format!("/v1/operations/{}", admitted.operation_id);
     let body = json!({
         "operation_id": admitted.operation_id,

@@ -12,7 +12,9 @@
 //! attempt) before it calls a provider, and records the result in a later statement.
 
 pub mod audit;
+pub mod baas;
 pub mod bootstrap;
+pub mod crypto;
 pub mod desired;
 pub mod error;
 pub mod guard;

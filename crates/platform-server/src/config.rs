@@ -64,6 +64,10 @@ pub struct Config {
     pub log_format: LogFormat,
     /// Optional built static console SPA directory, mounted at `/console`.
     pub console_dir: Option<PathBuf>,
+    /// Local directory for project object storage blobs (`BP_STORAGE_DIR`).
+    pub storage_dir: PathBuf,
+    /// Maximum upload body size in bytes for object storage (`BP_MAX_UPLOAD_BYTES`, default 10 MiB).
+    pub max_upload_bytes: usize,
 }
 
 impl Default for Config {
@@ -82,6 +86,8 @@ impl Default for Config {
             log_filter: "info".to_owned(),
             log_format: LogFormat::Text,
             console_dir: None,
+            storage_dir: std::env::temp_dir().join("bp-storage"),
+            max_upload_bytes: 10 * 1024 * 1024,
         }
     }
 }
@@ -172,6 +178,14 @@ impl Config {
             log_filter: var("BP_LOG").unwrap_or(defaults.log_filter),
             log_format,
             console_dir: var("BP_CONSOLE_DIR").map(PathBuf::from),
+            storage_dir: var("BP_STORAGE_DIR")
+                .map_or_else(|| defaults.storage_dir.clone(), PathBuf::from),
+            max_upload_bytes: parse(
+                &var,
+                "BP_MAX_UPLOAD_BYTES",
+                defaults.max_upload_bytes,
+                &mut errors,
+            ),
         };
         if !(1..=1 << 20).contains(&config.max_body_bytes) {
             errors.push("BP_MAX_BODY_BYTES must be 1 to 1048576".to_owned());
